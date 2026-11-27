@@ -1,7 +1,7 @@
 import type { CollectionAfterChangeHook, CollectionBeforeChangeHook, CollectionBeforeDeleteHook, CollectionBeforeOperationHook, CollectionSlug, Payload } from 'payload'
 
 import type { ID, Req, User } from './types.js'
-import { configOf, GuardianError, idOf, loadUser, minorState, same } from './util.js'
+import { configOf, GuardianError, hostCall, idOf, loadUser, minorState, same, TransactionLost } from './util.js'
 
 /** Set by the plugin while applying an approved suggestion as the minor. */
 export const APPLYING = Symbol.for('guardians.applying')
@@ -77,10 +77,14 @@ async function isAccount(payload: Payload, id: ID, req: Req): Promise<boolean> {
  * The site's `actingFor` answer for `req`. Only null or undefined means nobody is acting for anyone (null here). Any
  * other answer must name the actor, by id or as a record with an id, and the actor must be an account in the users
  * collection, read inside the caller's transaction when there is one. Otherwise, or if that read fails, who is acting
- * is unknown: this throws, as it does when `actingFor` throws. The read can't roll the transaction back.
+ * is unknown: this throws, as it does when `actingFor` throws. The read can't roll the transaction back. If
+ * `actingFor` lost the caller's transaction (a Payload read it made failed, caught or not), this throws
+ * `TransactionLost`, and so does every caller.
  */
 export async function actingNow(payload: Payload, req: Req): Promise<{ actor: ID; target: ID } | null> {
-  const acting: unknown = await configOf(payload).actingFor(req)
+  const out = await hostCall(payload, [req], () => configOf(payload).actingFor(req))
+  if (!out.ok) throw out.error
+  const acting: unknown = out.value
   if (acting === null || acting === undefined) return null
   const { actor, target } = acting as { actor?: unknown; target: ID }
   const id = idOf(actor)
@@ -116,6 +120,7 @@ export async function ownSession(payload: Payload, req: Req | undefined, user: U
     const fromUsers = user?.collection === undefined || user.collection === o.users
     ok = Boolean(req && id !== null && fromUsers && same(await writer(req, payload), id))
   } catch (error) {
+    if (error instanceof TransactionLost) throw error
     payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: couldn’t tell who is acting, so it said no' })
     ok = false
   }
@@ -134,7 +139,8 @@ async function refuseGuardianWrite(req: Req, owners: unknown[]) {
   let who: ID | null
   try {
     who = await writer(req)
-  } catch {
+  } catch (error) {
+    if (error instanceof TransactionLost) throw error
     throw new GuardianError('suggestionRequired', 'This change can’t be checked right now, so it wasn’t saved.', 403)
   }
   if (who === null) return
@@ -196,7 +202,8 @@ export const guardBulkUpdate: CollectionBeforeOperationHook = async ({ operation
     if (who === null) return args
     const { totalDocs } = await req.payload.count({ collection: o.guardianships as CollectionSlug, where: { and: [{ guardian: { equals: who } }, { status: { equals: 'active' } }] }, overrideAccess: true })
     guarding = totalDocs > 0
-  } catch {
+  } catch (error) {
+    if (error instanceof TransactionLost) throw error
     guarding = true // can't tell: refuse
   }
   if (guarding) throw new GuardianError('suggestionRequired', 'Guardians change records one at a time, so each change can be checked. Bulk updates aren’t allowed here.', 403)

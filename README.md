@@ -2,7 +2,7 @@
 
 Guardians for Payload: link a minor's account to up to two guardians, turn a guardian's changes to the minor's records into suggestions the minor decides, and route the minor's bigger requests to a guardian.
 
-**Status:** 0.1.0 is on npm (2026-11-14). Main has changes since then that aren't released yet, listed in the changelog; one of them changes how the functions are called. 166 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, decisions refused outside the person's own session, refusals when `actingFor` doesn't say who is acting, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
+**Status:** 0.1.0 is on npm (2026-11-14). Main has changes since then that aren't released yet, listed in the changelog; one of them changes how the functions are called. 175 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, decisions refused outside the person's own session, refusals when `actingFor` doesn't say who is acting, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
 
 ## What it does
 
@@ -42,13 +42,18 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
   - `requestApproval` tells every active guardian, and each of them can read it. Tell the kid it goes to their guardian before calling it.
   - `decideApproval`: the first decision wins, and the other gets `notPending` (409), even when both arrive at once. If a decision fails on a write conflict about something else, and the request is still pending, the answer is `busy` (409): That didn’t go through. Please try again. Approving runs `apply` as the minor, in the same transaction, so a failed `apply` leaves the request pending. An expired request is marked expired and can't be approved. Someone who can't decide it (the kid came of age, say) gets `notFound`, and the request is left as it was.
 - **Notices** go through the Notifications plugin when it's installed (the plugin registers its kinds itself, with no import), else your `onNotice`. They carry no names or ages.
-- **Inside a transaction, a failure fails the request.** Payload rolls a transaction back when one of its operations fails, even if the error is caught. Anything written afterwards with the same request is saved on its own.
+  - A notice that fails is logged, with the error's name only, and passed over. A notifier that's down never blocks what the notice is about: making or ending a link, a decision, or deleting an account.
+  - `useLinkCode`, `endLink`, `suggest`, `declineSuggestion`, `reopenSuggestion`, `withdrawSuggestion` and `requestApproval` save their writes outside your transaction. Their notices and events get your request without its `transactionID`, so they can't roll your transaction back, and they're saved even if you roll yours back.
+  - When an account is deleted, the other side of each link is told outside the delete's transaction, before the delete commits. If the delete then fails for another reason, the notice has already gone.
+  - `approveSuggestion` and `decideApproval` send their notices inside the decision's transaction.
+- **Inside a transaction, a lost transaction fails the call.** Payload rolls a transaction back when one of its operations fails, even if the error is caught. Anything written afterwards with the same request is saved on its own.
+  - After each of your `actingFor`, `access.manage`, `onNotice` (or Notifications), `onEvent` and an approval's `apply`, the plugin checks the transaction is still open: the request it gave, or its copy, still has the same `transactionID`, and the database adapter still has it open. If not, the call throws `TransactionLost` (code `transactionLost`, 500), even when your function caught its own error. Approving and deciding check again before they commit.
   - **If a plugin function, `viaGuardian`, or a write to a listed record throws inside your transaction, refusals included, roll it back and end the request. Never catch the error and carry on.**
-  - The same applies inside your `actingFor`, `access.manage` and `onNotice`: if a Payload operation you give the request to fails, let the error out. The plugin can't see an error your function catches.
+  - What the check can't see: a write your function makes after it lost the transaction is saved on its own before the plugin looks. Your `isMinor` is given no request, so it isn't checked. A database adapter that keeps no `sessions` list leaves only the `transactionID` comparison.
 - **Events** (`onEvent`) for every link, suggestion and decision, with references only: never the suggested data or ages. For your audit trail's `via`, `viaGuardian(req)` gives `{ kind: 'guardian', id }` when a guardian acts for a minor. It gives null when `actingFor` names no actor with an account. If `actingFor` or the account read throws, `viaGuardian` throws too.
 - **Access:**
   - Links and requests are read by their two sides and by managers (`access.manage`, required; only an answer of exactly `true` counts). For a request to a guardian, the guardian side is whoever is linked now. Who decided a request (`decidedBy`) is read by managers only.
-  - If `access.manage` throws, the read is refused. Inside a transaction, its error is passed on and the request fails.
+  - If `access.manage` throws, the read is refused, and `endLink` as staff and `setKidLimit` refuse. If it lost the transaction, the read or call fails with `TransactionLost`.
   - Codes are read by nobody.
   - Nobody writes any of them through the API.
 
@@ -97,7 +102,7 @@ Build the collections' indexes before first use. Run `endComeOfAge` and `pruneLi
 - Second-account signals (the same email domain or device as a linked minor) are your own site's job.
 - MongoDB with transactions (a replica set). Without transactions, approving and deciding refuse rather than half-apply.
 - If your `onEvent` throws during an approval, the approval rolls back: the audit record and the change go together.
-- A notice that fails is logged and passed over when there's no transaction. Inside one, the call fails. Payload deletes accounts in a transaction, so while `onNotice` or Notifications is failing, approvals can fail, and so can deleting an account that has guardian links.
+- A notice that fails is logged and passed over. One that rolls back the decision's transaction it was given fails an approval, with nothing saved.
 - A failing `onEvent` also stops a user deleting their own account. The delete rolls back, the links stay as they were, and REST answers 500.
 
 ## Commands

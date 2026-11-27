@@ -1,25 +1,24 @@
 import type { Access, CollectionConfig } from 'payload'
 
 import type { Resolved } from './types.js'
-import { managerSays } from './util.js'
+import { hostCall, managerSays } from './util.js'
 
 const nobody: Access = () => false
 const isManager = (o: Resolved) => async (args: Parameters<Access>[0]) => managerSays(args.req.payload, o.manage, args)
 
-/** The two sides of a link or request, and managers. Others see nothing. If the manage rule throws, nobody does. */
+/**
+ * The two sides of a link or request, and managers. Others see nothing. If the manage rule throws, nobody does; if
+ * it lost the caller's transaction, the read fails (`TransactionLost`).
+ */
 const sides =
   (o: Resolved, fields: string[]): Access =>
   async (args) => {
-    let manager: boolean
-    const inTransaction = Boolean(args.req.transactionID)
-    try {
-      manager = (await o.manage(args)) === true
-    } catch (error) {
-      args.req.payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: access.manage failed, so this read is refused' })
-      if (inTransaction) throw error
+    const out = await hostCall(args.req.payload, [args.req], () => o.manage(args))
+    if (!out.ok) {
+      args.req.payload.logger.error({ err: { name: (out.error as Error)?.name }, msg: 'guardians: access.manage failed, so this read is refused' })
       return false
     }
-    if (manager) return true
+    if (out.value === true) return true
     const u = args.req.user
     if (!u || u.collection !== o.users) return false
     return { or: fields.map((f) => ({ [f]: { equals: u.id } })) }

@@ -2,7 +2,7 @@ import type { CollectionAfterDeleteHook, CollectionSlug, Payload, Where } from '
 
 import { ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
-import { asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, same, sys } from './util.js'
+import { apart, asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, same, sys } from './util.js'
 
 type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -106,10 +106,13 @@ async function makeLink(payload: Payload, guardian: User, minor: User, args: { u
       ? new GuardianError('tooManyKids', 'This guardian already has the most kids an account can have. Staff can raise it.')
       : new GuardianError('tooManyGuardians', `An account can have at most ${o.maxGuardians} guardians.`)
   }
-  await emit(payload, { type: 'link-made', actor: String(args.user.id), target: String(minor.id), via: 'self', ref: { guardianship: String(link.id) }, req: args.req })
+  // The link is saved outside the caller's transaction, so its event and notices get the request without it: a
+  // site callback that fails can't roll back the caller's work, and the link stays made.
+  const after = apart(payload, args.req)
+  await emit(payload, { type: 'link-made', actor: String(args.user.id), target: String(minor.id), via: 'self', ref: { guardianship: String(link.id) }, req: after })
   // Both sides are told, and so is every other guardian the minor already has.
   const others = ((await payload.find({ collection: o.guardianships as CollectionSlug, where: { and: [{ minor: { equals: minor.id } }, { status: { equals: 'active' } }, { id: { not_equals: link.id } }] }, pagination: false, ...sys })).docs as Doc[]).map((d) => idOf(d.guardian)!)
-  for (const to of [guardian.id, minor.id, ...others]) await notice(payload, { to, kind: 'guardians:link-made', params: {}, actor: args.user.id, req: args.req })
+  for (const to of [guardian.id, minor.id, ...others]) await notice(payload, { to, kind: 'guardians:link-made', params: {}, actor: args.user.id, req: after })
   return { guardianship: link.id }
 }
 
@@ -126,8 +129,10 @@ export async function endLink(payload: Payload, args: { user: User; guardianship
   const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: reason, endedBy: args.user.id } } as never)
   if (!done) return
   await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
-  await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: args.req })
-  for (const to of [link.guardian, link.minor]) if (!same(to, args.user.id)) await notice(payload, { to: idOf(to)!, kind: 'guardians:link-ended', params: {}, req: args.req })
+  // Ended outside the caller's transaction: the event and notices get the request without it (see makeLink).
+  const after = apart(payload, args.req)
+  await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: after })
+  for (const to of [link.guardian, link.minor]) if (!same(to, args.user.id)) await notice(payload, { to: idOf(to)!, kind: 'guardians:link-ended', params: {}, req: after })
 }
 
 /** Ends every link whose minor has come of age. Run daily; access stops at once anyway, at each check. */
@@ -154,7 +159,8 @@ export async function endComeOfAge(payload: Payload): Promise<number> {
 /**
  * When an account is deleted, every active link it's on ends with `account-deleted`, inside the delete's
  * transaction. A deleted guardian stops holding one of the minor's places, and their pending suggestions are
- * withdrawn. The other side is told.
+ * withdrawn. The other side is told, outside the transaction. The event is recorded inside it: a failing `onEvent`
+ * rolls the delete back.
  */
 export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) => {
   const payload = req.payload
@@ -167,7 +173,9 @@ export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) 
     await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, req)
     await emit(payload, { type: 'link-ended', actor: null, target: String(idOf(link.minor)), via: 'system', ref: { guardianship: String(link.id), reason: 'account-deleted' }, req })
     const other = same(link.guardian, id) ? link.minor : link.guardian
-    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req })
+    // Outside the delete's transaction, so a notifier that fails, even one that rolls back what it was given,
+    // can't stop the account being deleted. It's sent before the delete commits.
+    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req: apart(payload, req) })
   }
 }
 

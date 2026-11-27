@@ -2,7 +2,7 @@ import type { CollectionSlug, Payload, PayloadRequest, Where } from 'payload'
 
 import { APPLYING, canActAs, ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
-import { asReq, configOf, DAY, emit, GuardianError, idOf, loadUser, minorNow, notice, same, sys, transaction } from './util.js'
+import { apart, asReq, configOf, DAY, emit, GuardianError, hostCall, idOf, loadUser, minorNow, notice, same, sys, transaction } from './util.js'
 
 type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 /** The most a suggestion's data may be, as JSON: 64 KB. */
@@ -85,8 +85,8 @@ export async function suggest(payload: Payload, args: { guardian: User; minor: I
     } as never,
     ...sys,
   })) as Doc
-  await emit(payload, { type: 'suggested', actor: String(args.guardian.id), target: String(args.minor), via: 'guardian', ref: { request: String(doc.id), collection: args.collection, ...(args.id !== undefined ? { record: String(args.id) } : {}) }, req: args.req })
-  await notice(payload, { to: args.minor, kind: 'guardians:suggestion', params: {}, actor: args.guardian.id, req: args.req })
+  await emit(payload, { type: 'suggested', actor: String(args.guardian.id), target: String(args.minor), via: 'guardian', ref: { request: String(doc.id), collection: args.collection, ...(args.id !== undefined ? { record: String(args.id) } : {}) }, req: apart(payload, args.req) })
+  await notice(payload, { to: args.minor, kind: 'guardians:suggestion', params: {}, actor: args.guardian.id, req: apart(payload, args.req) })
   return { request: doc.id }
 }
 
@@ -137,8 +137,8 @@ export async function declineSuggestion(payload: Payload, args: { minor: User; r
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'declined', decidedAt: new Date().toISOString(), decidedBy: args.minor.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
-  await emit(payload, { type: 'suggestion-declined', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: args.req })
-  await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'declined' }, req: args.req })
+  await emit(payload, { type: 'suggestion-declined', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: apart(payload, args.req) })
+  await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'declined' }, req: apart(payload, args.req) })
 }
 
 /** The minor reopens a declined suggestion, from their own session: it's back on their list to decide again. */
@@ -147,7 +147,7 @@ export async function reopenSuggestion(payload: Payload, args: { minor: User; re
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'declined', { status: 'pending', decidedAt: null, decidedBy: null }))) throw new GuardianError('notDeclined', 'Only a declined suggestion can be reopened.')
-  await emit(payload, { type: 'suggestion-reopened', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: args.req })
+  await emit(payload, { type: 'suggestion-reopened', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: apart(payload, args.req) })
 }
 
 /** The guardian who suggested it withdraws it while it's pending, in their own name. */
@@ -156,7 +156,7 @@ export async function withdrawSuggestion(payload: Payload, args: { guardian: Use
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.guardian, args.guardian.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'withdrawn', decidedAt: new Date().toISOString(), decidedBy: args.guardian.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
-  await emit(payload, { type: 'suggestion-withdrawn', actor: String(args.guardian.id), target: String(idOf(r.minor)), via: 'guardian', ref: { request: String(r.id) }, req: args.req })
+  await emit(payload, { type: 'suggestion-withdrawn', actor: String(args.guardian.id), target: String(idOf(r.minor)), via: 'guardian', ref: { request: String(r.id) }, req: apart(payload, args.req) })
 }
 
 /** The minor's to-decide count, for a badge. */
@@ -196,8 +196,8 @@ export async function requestApproval(payload: Payload, args: { minor: User; kin
     } as never,
     ...sys,
   })) as Doc
-  await emit(payload, { type: 'approval-requested', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(doc.id), kind: args.kind }, req: args.req })
-  for (const g of guardians) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: args.req })
+  await emit(payload, { type: 'approval-requested', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(doc.id), kind: args.kind }, req: apart(payload, args.req) })
+  for (const g of guardians) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: apart(payload, args.req) })
   return { request: doc.id }
 }
 
@@ -241,7 +241,8 @@ export async function decideApproval(payload: Payload, args: { guardian: User; r
       if (!minor) throw NOT_FOUND()
       // As the minor: the request's user is the minor, inside the decision's transaction.
       const asMinor = { ...tx, user: { ...minor, collection: o.users } } as unknown as PayloadRequest
-      await kind.apply({ request: r, minor, guardian: args.guardian, req: asMinor, payload })
+      const ran = await hostCall(payload, [asMinor, tx], () => kind.apply({ request: r, minor, guardian: args.guardian, req: asMinor, payload }))
+      if (!ran.ok) throw ran.error
     }
     await emit(payload, { type: args.approve ? 'approval-approved' : 'approval-declined', actor: String(args.guardian.id), target: String(idOf(r.minor)), via: 'guardian', ref: { request: String(r.id), kind: String(r.kind) }, req: tx })
     await notice(payload, { to: idOf(r.minor)!, kind: 'guardians:approval-decided', params: { decision: args.approve ? 'approved' : 'declined' }, req: tx })

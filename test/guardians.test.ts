@@ -29,6 +29,12 @@ let usersAfterReadFails: string | null = null
 let actingForReadFails = false
 let noticeReadFails = false
 let manageReadFails = false
+// Site code that catches its own failed read and carries on: Payload has rolled the transaction back by then.
+let actingForCatches: false | 'own' | 'copy' = false
+let manageCatches = false
+let eventCatches = false
+let applyCatches = false
+let noticeMode: 'ok' | 'throws' | 'catchRead' = 'ok'
 const failingRead = (req: unknown) => (req as PayloadRequest).payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', overrideAccess: true, req: req as PayloadRequest })
 
 const FUTURE = '2099-01'
@@ -123,6 +129,7 @@ beforeAll(async () => {
         access: {
           manage: ({ req }) => {
             if (manageReadFails) return failingRead(req).then(() => true)
+            if (manageCatches) return failingRead(req).then(() => false, () => false)
             const role = (req.user as { role?: string } | null)?.role
             if (role === 'throws') throw new Error('made-up failure')
             // A truthy answer that isn't exactly true (a where query) doesn't make someone a manager.
@@ -134,6 +141,7 @@ beforeAll(async () => {
           // A switcher that fails, or one that says someone is acting without saying who.
           if (actingForMode === 'throws') throw new Error('made-up failure')
           if (actingForReadFails) return failingRead(req).then(() => null)
+          if (actingForCatches) return failingRead(actingForCatches === 'copy' ? { ...req } : req).then(() => null, () => null)
           if (actingForMode === 'answer') return actingForAnswer as never
           const t = req.headers?.get?.('x-acting-for')
           if (actingForMode === 'noActor' && t) return { actor: null as never, target: t }
@@ -148,17 +156,22 @@ beforeAll(async () => {
               if (applyThrows) throw new Error('made-up failure')
               // A write conflict on something unrelated to the request, as MongoDB reports it.
               if (applyConflicts) throw Object.assign(new Error('made-up write conflict'), { code: 112, codeName: 'WriteConflict', errorLabels: ['TransientTransactionError'] })
+              // It catches the failure and returns. (A write it made after this would be saved on its own.)
+              if (applyCatches) return void (await failingRead(req).catch(() => undefined))
               applySawUser = (req.user as { id?: unknown } | null)?.id ?? null
               await p.create({ collection: 'joined' as never, data: { who: String(minor.id), what: String(request.ref) } as never, overrideAccess: true, req })
             },
           },
         },
-        onEvent: (e) => {
+        onEvent: async (e) => {
           if (eventThrows) throw new Error('made-up audit failure')
+          if (eventCatches && e.req) await failingRead(e.req).catch(() => undefined)
           events.push({ ...e, req: undefined })
         },
         onNotice: async ({ to, kind, req }) => {
           if (noticeReadFails) await failingRead(req ?? { payload })
+          if (noticeMode === 'throws') throw new Error('made-up notifier outage')
+          if (noticeMode === 'catchRead') await failingRead(req ?? { payload }).catch(() => undefined)
           notices.push({ to: String(to), kind })
         },
       }),
@@ -188,6 +201,11 @@ beforeEach(() => {
   actingForReadFails = false
   noticeReadFails = false
   manageReadFails = false
+  actingForCatches = false
+  manageCatches = false
+  eventCatches = false
+  applyCatches = false
+  noticeMode = 'ok'
 })
 
 describe('links', () => {
@@ -1314,7 +1332,7 @@ describe('decisions on an account need that person’s own session', () => {
    * A site route in its own transaction: it writes A, takes `step`, writes B and commits. If anything throws, it rolls
    * back. Gives what ended up saved, and what threw.
    */
-  const hostRoute = async (user: User, actingAs: User | undefined, step: (req: PayloadRequest) => Promise<unknown>) => {
+  const hostRoute = async (user: User, actingAs: User | undefined, step: (req: PayloadRequest) => Promise<unknown>, tolerate: string[] = []) => {
     const what = `route-${++n}`
     const transactionID = (await payload.db.beginTransaction!())!
     const req = { ...reqAs(user, actingAs), transactionID, context: {} } as unknown as PayloadRequest
@@ -1322,7 +1340,12 @@ describe('decisions on an account need that person’s own session', () => {
     let threw: string | null = null
     try {
       await write('A')
-      await step(req)
+      // A site that catches the refusals it expects and carries on: anything else ends the route.
+      try {
+        await step(req)
+      } catch (e) {
+        if (!tolerate.includes(await refusedCode(Promise.reject(e)))) throw e
+      }
       await write('B')
       await payload.db.commitTransaction(transactionID)
     } catch (e) {
@@ -1397,10 +1420,10 @@ describe('decisions on an account need that person’s own session', () => {
       // With no transaction to lose, a notice that fails is still passed over.
       await declineSuggestion(payload, { minor: kid, request })
       expect(await status()).toBe('declined')
-      // In the site's transaction, the error reaches the site.
-      await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
+      // Deleting an account tells the other side outside the delete's transaction, so the delete goes through.
+      await payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })
       noticeReadFails = false
-      expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).not.toBeNull()
+      expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).toBeNull()
     })
 
     it('passes on a failing manage rule instead of just saying no', async () => {
@@ -1417,6 +1440,121 @@ describe('decisions on an account need that person’s own session', () => {
       }
       // Outside a transaction it still just says no.
       expect(await refusedCode(setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9 }))).toBe('notAllowed')
+    })
+  })
+
+  describe('when a notifier is down, or a site callback loses the transaction', () => {
+    const linked = async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const guardianship = await link(parent, kid)
+      return { parent, kid, guardianship }
+    }
+    const linkOf = async (id: unknown) => (await payload.findByID({ collection: 'guardianships' as never, id: id as string, overrideAccess: true })) as Doc
+    const requestOf = async (id: unknown) => (await payload.findByID({ collection: 'guardian-requests' as never, id: id as string, overrideAccess: true })) as Doc
+    const lost = { saved: [], threw: 'This couldn’t be saved safely, so it wasn’t. Please try again.' }
+
+    for (const mode of ['throws', 'catchRead'] as const) {
+      it(`keeps a link made or ended by code when the notifier ${mode === 'throws' ? 'throws' : 'rolls back what it was given'}, in a transaction or not`, async () => {
+        const parent = await make()
+        const kid = await make(FUTURE)
+        const { code } = await createLinkCode(payload, { user: kid })
+        noticeMode = mode
+        let made: { guardianship: unknown } | undefined
+        expect(await hostRoute(parent, undefined, async (req) => (made = await G.useLinkCode(payload, { user: parent, code, req })))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect((await linkOf(made!.guardianship)).status).toBe('active')
+        // The code is used up.
+        expect(await refusedCode(useLinkCode(payload, { user: parent, code }))).toBe('badCode')
+        expect(await hostRoute(kid, undefined, (req) => G.endLink(payload, { user: kid, guardianship: made!.guardianship as string, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect((await linkOf(made!.guardianship)).status).toBe('ended')
+        // Outside a transaction too.
+        const again = await link(parent, kid)
+        expect((await linkOf(again)).status).toBe('active')
+        await endLink(payload, { user: parent, guardianship: again })
+        expect((await linkOf(again)).status).toBe('ended')
+      })
+
+      it(`deletes an account with guardian links when the notifier ${mode === 'throws' ? 'throws' : 'rolls back what it was given'}, in a transaction or not`, async () => {
+        const staff = await make(null, 'staff')
+        const one = await linked()
+        const two = await linked()
+        noticeMode = mode
+        await payload.delete({ collection: 'users', id: one.kid.id, overrideAccess: true })
+        expect(await payload.findByID({ collection: 'users', id: one.kid.id, overrideAccess: true, disableErrors: true })).toBeNull()
+        expect(await linkOf(one.guardianship)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+        expect(await hostRoute(staff, undefined, (req) => payload.delete({ collection: 'users', id: two.kid.id, overrideAccess: true, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect(await payload.findByID({ collection: 'users', id: two.kid.id, overrideAccess: true, disableErrors: true })).toBeNull()
+        expect(await linkOf(two.guardianship)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      })
+    }
+
+    it('keeps an approval’s decision when the notifier throws, in a transaction or not', async () => {
+      const { parent, kid } = await linked()
+      noticeMode = 'throws'
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-notice-1' })).request
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+      expect((await requestOf(one)).status).toBe('approved')
+      const two = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-notice-2' })).request
+      await decideApproval(payload, { guardian: parent, request: two, approve: true })
+      expect((await requestOf(two)).status).toBe('approved')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { in: ['p-notice-1', 'p-notice-2'] } } as never, overrideAccess: true })).totalDocs).toBe(2)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Noticed' } })
+      await approveSuggestion(payload, { minor: kid, request })
+      expect((await requestOf(request)).status).toBe('approved')
+    })
+
+    it('fails an approval, with nothing saved, when the notifier rolls back its transaction and returns', async () => {
+      const { parent, kid } = await linked()
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-lost-1' })).request
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Lost' } })
+      noticeMode = 'catchRead'
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect((await requestOf(one)).status).toBe('pending')
+      // In the plugin's own transaction.
+      expect(await refusedCode(decideApproval(payload, { guardian: parent, request: one, approve: true }))).toBe('transactionLost')
+      expect(await refusedCode(approveSuggestion(payload, { minor: kid, request }))).toBe('transactionLost')
+      expect((await requestOf(one)).status).toBe('pending')
+      expect((await requestOf(request)).status).toBe('pending')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Gecko')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'p-lost-1' } } as never, overrideAccess: true })).totalDocs).toBe(0)
+    })
+
+    it('throws when actingFor catches its own failed read', async () => {
+      const { parent, kid } = await linked()
+      actingForCatches = 'own'
+      expect(await hostRoute(parent, kid, viaGuardian)).toEqual(lost)
+      expect(await hostRoute(kid, undefined, (req) => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'Own' } as never, overrideAccess: true, req }))).toEqual(lost)
+      // A site that catches the refusal it expects still stops here.
+      expect(await hostRoute(kid, undefined, (req) => G.createLinkCode(payload, { user: kid, req }), ['notFound'])).toEqual(lost)
+      // Its read made on a copy of the request it was given: the transaction is gone though the request keeps its id.
+      actingForCatches = 'copy'
+      expect(await hostRoute(kid, undefined, (req) => G.createLinkCode(payload, { user: kid, req }), ['notFound'])).toEqual(lost)
+    })
+
+    it('throws when access.manage catches its own failed read, including on the copy of the request it gets', async () => {
+      const { parent, kid, guardianship } = await linked()
+      const staff = await make(null, 'staff')
+      manageCatches = true
+      expect(await hostRoute(staff, undefined, (req) => G.endLink(payload, { user: staff, guardianship, asStaff: true, req }), ['notFound'])).toEqual(lost)
+      expect(await hostRoute(staff, undefined, (req) => G.setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9, req }), ['notAllowed'])).toEqual(lost)
+      expect(await hostRoute(staff, undefined, (req) => payload.find({ collection: 'guardianships' as never, where: { minor: { equals: kid.id } } as never, overrideAccess: false, user: staff, req }))).toEqual(lost)
+      expect((await linkOf(guardianship)).status).toBe('active')
+    })
+
+    it('throws when onEvent or an approval’s apply catches its own failed read', async () => {
+      const { parent, kid } = await linked()
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-cb-1' })).request
+      eventCatches = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect((await requestOf(one)).status).toBe('pending')
+      eventCatches = false
+      applyCatches = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect(await refusedCode(decideApproval(payload, { guardian: parent, request: one, approve: true }))).toBe('transactionLost')
+      expect((await requestOf(one)).status).toBe('pending')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'p-cb-1' } } as never, overrideAccess: true })).totalDocs).toBe(0)
     })
   })
 

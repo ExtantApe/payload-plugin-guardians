@@ -41,19 +41,14 @@ export const hashCode = (secret: string, code: string) => createHash('sha256').u
 
 /**
  * Is this request a manager's? Only an answer of exactly `true` counts. If the site's rule throws, the answer is
- * no: the caller refuses (403 through the API, the plugin's own refusal in its functions), never a 500. Inside a
- * transaction the error is passed on instead, because a read the rule made may have rolled it back.
+ * no: the caller refuses (403 through the API, the plugin's own refusal in its functions), never a 500. If the rule
+ * lost the caller's transaction (a Payload read it made failed, caught or not), this throws `TransactionLost`.
  */
 export async function managerSays(payload: Payload, manage: Resolved['manage'], args: Parameters<Resolved['manage']>[0]): Promise<boolean> {
-  // Read first: a failed Payload read takes the transaction off the request.
-  const inTransaction = Boolean(args.req.transactionID)
-  try {
-    return (await manage(args)) === true
-  } catch (error) {
-    if (inTransaction) throw error
-    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: access.manage failed, so it counts as no' })
-    return false
-  }
+  const out = await hostCall(payload, [args.req], () => manage(args))
+  if (out.ok) return out.value === true
+  payload.logger.error({ err: { name: (out.error as Error)?.name }, msg: 'guardians: access.manage failed, so it counts as no' })
+  return false
 }
 
 /** Is this account a minor now: yes, no, or unknown (isMinor threw, or gave something other than a boolean). */
@@ -78,25 +73,73 @@ export async function loadUser(payload: Payload, id: ID | null, req?: Req): Prom
   return u ? { ...u, collection: configOf(payload).users } : null
 }
 
+/** An event for the site's `onEvent`. If it throws, so does this; if it lost the caller's transaction, this throws `TransactionLost`. */
 export async function emit(payload: Payload, event: Parameters<NonNullable<Resolved['onEvent']>>[0]) {
-  await configOf(payload).onEvent?.(event)
+  const onEvent = configOf(payload).onEvent
+  if (!onEvent) return
+  const out = await hostCall(payload, [event.req], () => onEvent(event))
+  if (!out.ok) throw out.error
 }
 
 /**
  * A notice through the Notifications plugin when it's installed, else the site's own `onNotice`. One that fails is
- * logged and passed over, except inside a transaction: there the error is passed on, because the failure may have
- * rolled the transaction back, and the call must not look as if it worked.
+ * logged (the error's name only) and passed over, so a notifier that's down never blocks what the notice is about.
+ * If it lost the caller's transaction (a Payload write or read it made with `req` failed, caught or not), this
+ * throws `TransactionLost`, so nothing goes on as if the transaction were still there.
  */
 export async function notice(payload: Payload, args: { to: ID; kind: string; params?: Record<string, string>; link?: string; actor?: ID | null; req?: Req }) {
-  const inTransaction = Boolean(args.req?.transactionID)
-  try {
+  const out = await hostCall(payload, [args.req], async () => {
     const notify = payload.config.custom?.notifications?.notify as ((p: Payload, i: unknown, r?: Req) => Promise<unknown>) | undefined
     if (notify) await notify(payload, { recipient: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, actor: args.actor ?? null }, args.req)
     else await configOf(payload).onNotice?.({ to: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, req: args.req })
-  } catch (error) {
-    payload.logger.error({ kind: args.kind, err: { name: (error as Error)?.name }, msg: 'guardians: notice not sent' })
-    if (inTransaction) throw error
+  })
+  if (!out.ok) payload.logger.error({ kind: args.kind, err: { name: (out.error as Error)?.name }, msg: 'guardians: notice not sent' })
+}
+
+/** The caller's transaction was rolled back while the plugin, or a site callback it ran, was working in it. */
+export class TransactionLost extends GuardianError {
+  constructor() {
+    super('transactionLost', 'This couldn’t be saved safely, so it wasn’t. Please try again.', 500)
   }
+}
+
+/**
+ * Is the transaction `id` still open for every request in `reqs`? Payload takes the id off a request whose
+ * operation failed, and the official database adapters drop a rolled-back transaction from `payload.db.sessions`,
+ * which also catches a request the site copied.
+ */
+export function stillOpen(payload: Payload, reqs: (Req | undefined)[], id: unknown): boolean {
+  for (const r of reqs) if (r && r.transactionID !== id) return false
+  const sessions = (payload.db as { sessions?: Record<string, unknown> }).sessions
+  if (sessions && typeof sessions === 'object' && !(id instanceof Promise) && !Object.prototype.hasOwnProperty.call(sessions, String(id))) return false
+  return true
+}
+
+/**
+ * Runs a site callback that was handed `reqs` (the request itself, or copies of it). If the first of them was in a
+ * transaction and that transaction is gone afterwards, this throws `TransactionLost`, whether the callback threw or
+ * not. Otherwise it gives the callback's answer, or its error for the caller to handle.
+ */
+export async function hostCall<T>(payload: Payload, reqs: (Req | undefined)[], fn: () => T | Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+  const id = reqs.find((r) => r?.transactionID)?.transactionID
+  let out: { ok: true; value: T } | { ok: false; error: unknown }
+  try {
+    out = { ok: true, value: await fn() }
+  } catch (error) {
+    out = { ok: false, error }
+  }
+  if (id && !stillOpen(payload, reqs, id)) throw new TransactionLost()
+  return out
+}
+
+/**
+ * `req` without its transaction, for site callbacks after writes that didn't join the caller's transaction. The
+ * writes are already saved, so a callback that fails can't roll the caller's transaction back.
+ */
+export function apart(payload: Payload, req?: Req): PayloadRequest {
+  const r = asReq(payload, req) as Partial<PayloadRequest>
+  delete r.transactionID
+  return r as PayloadRequest
 }
 
 /**
@@ -119,14 +162,21 @@ export function lostRace(error: unknown): boolean {
  */
 export async function transaction<T>(payload: Payload, req: Req | undefined, fn: (req: PayloadRequest) => Promise<T>, stillPending?: () => Promise<boolean>): Promise<T> {
   const base = asReq(payload, req)
-  if (base.transactionID) return fn(base)
+  if (base.transactionID) {
+    const id = base.transactionID
+    const out = await fn(base)
+    if (!stillOpen(payload, [base], id)) throw new TransactionLost()
+    return out
+  }
   const id = (await payload.db.beginTransaction?.()) ?? undefined
   // Approving applies a change and records the decision together, or not at all: without transactions, refuse.
   if (!id) throw new GuardianError('noTransactions', 'Guardians needs database transactions (a MongoDB replica set) to apply decisions safely.', 500)
   const r = { ...base, transactionID: id } as PayloadRequest
   try {
     const out = await fn(r)
-    if (id) await payload.db.commitTransaction(id)
+    // Something rolled it back without saying so: committing now would report nothing saved as done.
+    if (!stillOpen(payload, [r], id)) throw new TransactionLost()
+    await payload.db.commitTransaction(id)
     return out
   } catch (error) {
     if (id) await payload.db.rollbackTransaction(id).catch(() => undefined)

@@ -2,6 +2,25 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: a failed notice is passed over, and a lost transaction fails the call
+
+175 tests (9 added, in `when a notifier is down, or a site callback loses the transaction`; 1 changed).
+
+| Promise | Test |
+| --- | --- |
+| A notifier that throws, or rolls back the request it was given, leaves a link made or ended by `useLinkCode` and `endLink`, in a host transaction (A and B saved) and outside one; the code stays used | `keeps a link made or ended by code when the notifier …` (2) |
+| The same notifiers don't stop deleting an account with guardian links, on its own or in a host transaction; the links end with `account-deleted` | `deletes an account with guardian links when the notifier …` (2) |
+| A notifier that throws leaves an approval's decision standing, in a host transaction and in the plugin's own | `keeps an approval’s decision when the notifier throws…` |
+| A notifier that rolls back the decision's transaction and returns fails the call with `transactionLost`, nothing saved, in a host transaction and in the plugin's own | `fails an approval, with nothing saved…` |
+| `actingFor` catching its own failed read, on the request or a copy, throws for `viaGuardian`, a record write and `createLinkCode`, even past a site that catches refusals | `throws when actingFor catches its own failed read` |
+| `access.manage` doing the same, on its copy of the request, throws for staff `endLink`, `setKidLimit` and a collection read | `throws when access.manage catches its own failed read…` |
+| `onEvent` and an approval's `apply` doing the same throw, and the request stays pending | `throws when onEvent or an approval’s apply catches…` |
+| Deleting an account while the notifier rolls back what it was given goes through | `doesn’t report a decision as made…` (changed: it expected the delete to fail) |
+
+On 7018c78 the 9 new tests and the changed one fail. Mutation check in a scratch copy: dropping the adapter's sessions check fails the copied-request case.
+
+Gaps skipped: a write a site callback makes after losing the transaction (saved on its own before the plugin can look; the README says so), `isMinor` (given no request), a transaction the database server itself ends, and the SQL adapter (not installed here, so its sessions list wasn't checked).
+
 ## 2026-11-27: no failure leaves a rolled-back transaction unseen
 
 166 tests (6 added, in `inside the caller’s transaction`). A stand-in host route begins a transaction, writes A, runs a step, writes B and commits. The saved result must never be B alone.
