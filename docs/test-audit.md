@@ -2,6 +2,25 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: a named actor must be a real account
+
+160 tests (34 added).
+
+| Promise | Test |
+| --- | --- |
+| 15 actors that are no account (the guardian's id padded or with invisible characters, a zero-width space, -1, the text null, an unused id, a deleted account) are refused by every function that acts for someone, by single record writes and by a bulk update, with nothing written; `viaGuardian` gives null | `when actingFor names …, who is acting is unknown` (2 each) |
+| The same when the actor's lookup throws | `refuses everything, and writes nothing, when the actor’s account can’t be looked up` |
+| An id with something unseen at an end is refused even if a lookup would find it; clean text and numbers pass the form check | `refuses an id with something unseen at an end…` (stand-in lookup) |
+| The lookup joins the caller's transaction | `looks the actor up inside the caller’s transaction` |
+| Real number ids work as before; an unused number is refused | `reads a real number id as before…` (a second site) |
+| Real text ids work as before | every older test, on MongoDB's text ids |
+
+On 1e00665, the 15 refusal tests, the failing lookup and the number-id test (at its unused number) fail. The stand-in test was added after that run. Mutation check in a scratch copy: leaving the transaction out of the lookup, and dropping the id's form check, are each caught.
+
+Gaps skipped: a users collection with custom text ids, and database id objects as the actor. The exact-id comparison after the lookup has no test of its own: it guards against a database reading one id as another.
+
+The section below describes the form check as first written; this one replaces its last line about real accounts.
+
 ## 2026-11-27: only null or undefined means nobody is acting
 
 126 tests (74 added).

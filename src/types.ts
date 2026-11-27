@@ -51,8 +51,9 @@ export type GuardiansOptions = {
   access: { manage: Access }
   /**
    * Who is acting for whom on this request: the site's switcher (Hats, or its own). Only null or undefined means
-   * nobody is acting for anyone. Any other answer must name the actor (an id, or a record with one; blank text, 0 and
-   * NaN name nobody), or the plugin counts who is acting as unknown and refuses.
+   * nobody is acting for anyone. Any other answer must name the actor, an account in the users collection, by id or as
+   * a record with one (an id with a space or invisible character at either end, blank text included, 0 and NaN name
+   * nobody), or the plugin counts who is acting as unknown and refuses.
    */
   actingFor: (req: Req) => ActingFor | Promise<ActingFor>
   /** Collections holding a minor's own records. */

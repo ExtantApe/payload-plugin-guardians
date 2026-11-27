@@ -40,20 +40,26 @@ export async function canActAs(payload: Payload, args: { actor: ID | null | unde
   }
 }
 
-/** An id that names someone: text that isn't blank, or a finite number other than 0. */
-const namesSomeone = (id: unknown) => (typeof id === 'string' && id.trim() !== '') || (typeof id === 'number' && Number.isFinite(id) && id !== 0)
+/** A space, or an invisible, format or control character (U+200B, say), at either end of an id. */
+const UNSEEN_END = /^[\s\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]|[\s\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]$/u
+/** An id in a form that can name someone: text with nothing unseen at its ends, or a finite number other than 0. */
+const canName = (id: unknown) => (typeof id === 'string' && id !== '' && !UNSEEN_END.test(id)) || (typeof id === 'number' && Number.isFinite(id) && id !== 0)
 
 /**
  * The site's `actingFor` answer for `req`. Only null or undefined means nobody is acting for anyone (null here). Any
- * other answer must name the actor, by id or as a record with an id. One that doesn't means who is acting is unknown:
- * this throws, as it does when `actingFor` throws.
+ * other answer must name the actor, by id or as a record with an id, and the actor must be an account in the users
+ * collection, read inside the caller's transaction when there is one. Otherwise, or if that read fails, who is acting
+ * is unknown: this throws, as it does when `actingFor` throws.
  */
 export async function actingNow(payload: Payload, req: Req): Promise<{ actor: ID; target: ID } | null> {
   const acting: unknown = await configOf(payload).actingFor(req)
   if (acting === null || acting === undefined) return null
   const { actor, target } = acting as { actor?: unknown; target: ID }
   const id = idOf(actor)
-  if (!namesSomeone(id)) throw new Error('Guardians: actingFor named no actor.')
+  if (!canName(id)) throw new Error('Guardians: actingFor named no actor.')
+  const account = await loadUser(payload, id, req)
+  // The account found must have exactly this id, not one the database read it as.
+  if (!account || String(account.id) !== String(id)) throw new Error('Guardians: actingFor named an actor who isn’t an account here.')
   return { actor: id!, target }
 }
 

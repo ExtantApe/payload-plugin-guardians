@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 import * as G from '../src/index.js'
 import { canActAs, endComeOfAge, guardiansPlugin, pendingCount, viaGuardian, type GuardianEvent, type User } from '../src/index.js'
-import { guardBeforeChange } from '../src/act.js'
+import { actingNow, guardBeforeChange } from '../src/act.js'
 import { lostRace } from '../src/util.js'
 
 // Made-up people on a throwaway in-memory database. A minor has `minorUntil` in the future.
@@ -1017,6 +1017,33 @@ describe('decisions on an account need that person’s own session', () => {
     expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: request as string, overrideAccess: true })) as Doc).status).toBe('pending')
   })
 
+  const kidRecords = async (kid: User) => {
+    const a = await animal(kid)
+    await payload.create({ collection: 'diary' as never, data: { keeper: kid.id, text: 'Before' } as never, overrideAccess: true })
+    return a
+  }
+
+  /**
+   * Single writes and a bulk update on a kid's records, from the guardian's own session and the kid's (with who is
+   * acting unknown, the kid's could be anyone's): all refused, and nothing written.
+   */
+  const expectWritesRefused = async (a: Doc, parent: User, kid: User) => {
+    for (const [session, user] of [['guardian', parent], ['kid', kid]] as const) {
+      const req = () => reqAs(user)
+      const writes: [string, () => Promise<unknown>][] = [
+        ['create', () => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'x' } as never, overrideAccess: true, req: req() })],
+        ['update', () => payload.update({ collection: 'animals' as never, id: a.id, data: { name: 'x' } as never, overrideAccess: true, req: req() })],
+        ['delete', () => payload.delete({ collection: 'animals' as never, id: a.id, overrideAccess: true, req: req() })],
+        ['bulk update', () => payload.update({ collection: 'diary' as never, where: { keeper: { equals: kid.id } } as never, data: { text: 'x' } as never, overrideAccess: true, req: req() })],
+      ]
+      for (const [name, write] of writes) {
+        const before = await snapshot()
+        expect.soft(await refusedCode(write()), `${session} ${name}`).toBe('suggestionRequired')
+        expect.soft(await snapshot(), `${session} ${name} wrote something`).toBe(before)
+      }
+    }
+  }
+
   // Answers that are neither null nor undefined and name no actor.
   const UNKNOWN: [string, unknown][] = [
     ['false', false],
@@ -1060,24 +1087,9 @@ describe('decisions on an account need that person’s own session', () => {
       const parent = await make()
       const kid = await make(FUTURE)
       await link(parent, kid)
-      const a = await animal(kid)
-      await payload.create({ collection: 'diary' as never, data: { keeper: kid.id, text: 'Before' } as never, overrideAccess: true })
+      const records = await kidRecords(kid)
       unknown()
-      // The guardian's own session, and the kid's: with who is acting unknown, the kid's could be anyone's.
-      for (const [session, user] of [['guardian', parent], ['kid', kid]] as const) {
-        const req = () => reqAs(user)
-        const writes: [string, () => Promise<unknown>][] = [
-          ['create', () => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'x' } as never, overrideAccess: true, req: req() })],
-          ['update', () => payload.update({ collection: 'animals' as never, id: a.id, data: { name: 'x' } as never, overrideAccess: true, req: req() })],
-          ['delete', () => payload.delete({ collection: 'animals' as never, id: a.id, overrideAccess: true, req: req() })],
-          ['bulk update', () => payload.update({ collection: 'diary' as never, where: { keeper: { equals: kid.id } } as never, data: { text: 'x' } as never, overrideAccess: true, req: req() })],
-        ]
-        for (const [name, write] of writes) {
-          const before = await snapshot()
-          expect.soft(await refusedCode(write()), `${session} ${name}`).toBe('suggestionRequired')
-          expect.soft(await snapshot(), `${session} ${name} wrote something`).toBe(before)
-        }
-      }
+      await expectWritesRefused(records, parent, kid)
     })
 
     it('gives an audit trail no guardian', async () => {
@@ -1121,6 +1133,152 @@ describe('decisions on an account need that person’s own session', () => {
       expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Job')
     })
   })
+
+  type Ids = { parent: string; gone: string }
+  // Ids that look filled in but are no account here. Each is given the guardian's real id and a deleted account's.
+  const NOT_ACCOUNTS: [string, (ids: Ids) => unknown][] = [
+    ['the guardian’s id after a space', ({ parent }) => ` ${parent}`],
+    ['the guardian’s id before a new line', ({ parent }) => `${parent}\n`],
+    ['the guardian’s id before a zero-width space', ({ parent }) => `${parent}\u200B`],
+    ['the guardian’s id after a zero-width space', ({ parent }) => `\u200B${parent}`],
+    ['the guardian’s id after a byte order mark', ({ parent }) => `\uFEFF${parent}`],
+    ['the guardian’s id before a word joiner', ({ parent }) => `${parent}\u2060`],
+    ['the guardian’s id before a null character', ({ parent }) => `${parent}\u0000`],
+    ['the guardian’s id before an invisible filler letter', ({ parent }) => `${parent}\u3164`],
+    ['the guardian’s id as a record, padded', ({ parent }) => ({ id: `${parent} ` })],
+    ['only a zero-width space', () => '\u200B'],
+    ['-1', () => -1],
+    ['the text null', () => 'null'],
+    ['an id no account has', () => '0123456789abcdef01234567'],
+    ['a deleted account’s id', ({ gone }) => gone],
+    ['a deleted account as a record', ({ gone }) => ({ id: gone })],
+  ]
+
+  describe.each(NOT_ACCOUNTS)('when actingFor names %s, who is acting is unknown', (_, name) => {
+    const setUp = async () => {
+      const f = await family()
+      await payload.create({ collection: 'diary' as never, data: { keeper: f.kid.id, text: 'Before' } as never, overrideAccess: true })
+      const gone = await make()
+      await payload.delete({ collection: 'users', id: gone.id, overrideAccess: true })
+      actingForMode = 'answer'
+      actingForAnswer = { actor: name({ parent: String(f.parent.id), gone: String(gone.id) }), target: String(f.kid.id) }
+      return f
+    }
+
+    it('refuses every decision, every record write and a bulk update, and writes nothing', async () => {
+      const f = await setUp()
+      await expectAllRefused(f, (whose) => reqAs(whose))
+      await expectWritesRefused(f.a, f.parent, f.kid)
+    })
+
+    it('gives an audit trail no guardian', async () => {
+      const f = await setUp()
+      expect(await viaGuardian(reqAs(f.parent, f.kid))).toBeNull()
+    })
+  })
+
+  it('refuses everything, and writes nothing, when the actor’s account can’t be looked up', async () => {
+    const f = await family()
+    await payload.create({ collection: 'diary' as never, data: { keeper: f.kid.id, text: 'Before' } as never, overrideAccess: true })
+    // A real account that nothing else here reads, so only the lookup of the actor fails.
+    const staffer = await make(null, 'staff')
+    actingForMode = 'answer'
+    actingForAnswer = { actor: String(staffer.id), target: String(f.kid.id) }
+    const real = payload.findByID.bind(payload)
+    let failed = 0
+    const spy = vi.spyOn(payload, 'findByID').mockImplementation((async (args: Parameters<Payload['findByID']>[0]) => {
+      if (args.collection === 'users' && String(args.id) === String(staffer.id)) {
+        failed++
+        throw new Error('made-up outage')
+      }
+      return real(args)
+    }) as never)
+    try {
+      await expectAllRefused(f, (whose) => reqAs(whose))
+      await expectWritesRefused(f.a, f.parent, f.kid)
+      expect(await viaGuardian(reqAs(f.parent, f.kid))).toBeNull()
+      expect(failed).toBeGreaterThan(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('refuses an id with something unseen at an end even if an account had exactly that id', async () => {
+    // A stand-in lookup that finds any id, as a users collection with text ids could.
+    const spy = vi.spyOn(payload, 'findByID').mockImplementation((async ({ id }: { id: unknown }) => ({ id })) as never)
+    try {
+      for (const id of [' a', 'a ', '\ta', 'a\r', '\u00A0a', 'a\u200B', '\u200Ea', 'a\u00AD', 'a\u2800', 'a\uE000', '\u200B']) {
+        actingForMode = 'answer'
+        actingForAnswer = { actor: id, target: 'b' }
+        await expect(actingNow(payload, { payload }), JSON.stringify(id)).rejects.toThrow(/named no actor/)
+      }
+      for (const id of ['a', 'a b', 'user-1', 'null', -1, 7]) {
+        actingForAnswer = { actor: id, target: 'b' }
+        expect(await actingNow(payload, { payload }), JSON.stringify(id)).toEqual({ actor: id, target: 'b' })
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('looks the actor up inside the caller’s transaction', async () => {
+    const transactionID = (await payload.db.beginTransaction!())!
+    try {
+      const keeper = (await payload.create({ collection: 'users', data: { email: `p${++n}@example.com`, password: 'a made-up password' } as never, overrideAccess: true, req: { transactionID } as never })) as Doc
+      actingForMode = 'answer'
+      actingForAnswer = { actor: String(keeper.id), target: String(keeper.id) }
+      // The account exists only inside this transaction so far.
+      const req = { ...reqAs({ ...keeper, collection: 'users' } as unknown as User), transactionID, context: {} } as unknown as PayloadRequest
+      expect(await refusedCode(payload.create({ collection: 'animals' as never, data: { keeper: keeper.id, name: 'Own' } as never, overrideAccess: true, req }))).toBe('ok')
+    } finally {
+      await payload.db.rollbackTransaction(transactionID)
+    }
+  })
+
+  it('reads a real number id as before, on a site whose users have number ids', async () => {
+    let answer: unknown = null
+    const numbered = await getPayload({
+      key: 'numbered',
+      config: await buildConfig({
+        secret: 'test-secret-not-for-production',
+        telemetry: false,
+        typescript: { autoGenerate: false },
+        db: mongooseAdapter({ url: mongo.getUri('guardians-numbered'), ensureIndexes: true }),
+        admin: { user: 'users' },
+        collections: [
+          { slug: 'users', auth: true, fields: [{ name: 'id', type: 'number', required: true }] },
+          { slug: 'notes', fields: [{ name: 'keeper', type: 'relationship', relationTo: 'users' }] },
+        ],
+        plugins: [guardiansPlugin({ isMinor: (u) => Number(u.id) === 7, access: { manage: () => false }, actingFor: () => answer as never, records: [{ collection: 'notes', ownerField: 'keeper' }] })],
+      }),
+    })
+    try {
+      const models = (numbered.db as unknown as { collections: Record<string, { createCollection: () => Promise<unknown>; ensureIndexes: () => Promise<unknown> }> }).collections
+      for (const m of Object.values(models)) await m.createCollection().catch(() => undefined)
+      for (const m of Object.values(models)) await m.ensureIndexes()
+      const person = async (id: number) => ({ ...((await numbered.create({ collection: 'users', data: { id, email: `n${id}@example.com`, password: 'a made-up password' } as never, overrideAccess: true })) as Doc), collection: 'users' }) as unknown as User
+      const [kid, parent] = [await person(7), await person(8)]
+      const session = (user: User) => ({ user, headers: new Headers(), payload: numbered }) as unknown as PayloadRequest
+      const { code } = await G.createLinkCode(numbered, { user: kid, req: session(kid) })
+      await G.useLinkCode(numbered, { user: parent, code, req: session(parent) })
+      const write = (req: PayloadRequest) => refusedCode(numbered.create({ collection: 'notes' as never, data: { keeper: 7 } as never, overrideAccess: true, req }))
+      // The guardian, switched into the kid's account and named by number, is still the guardian.
+      answer = { actor: 8, target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect(await viaGuardian(session(kid))).toEqual({ kind: 'guardian', id: '8' })
+      expect(await refusedCode(G.createLinkCode(numbered, { user: parent, req: session(kid) }))).toBe('ok')
+      // The kid, named by number, still writes and decides as themselves.
+      answer = { actor: 7, target: 7 }
+      expect(await write(session(kid))).toBe('ok')
+      expect(await refusedCode(G.createLinkCode(numbered, { user: kid, req: session(kid) }))).toBe('ok')
+      // A number no account has is unknown.
+      answer = { actor: 99, target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect((await numbered.count({ collection: 'notes' as never, overrideAccess: true })).totalDocs).toBe(1)
+    } finally {
+      await numbered.destroy()
+    }
+  }, 120_000)
 
   it('reads an actor given as a record with an id', async () => {
     const kid = await make(FUTURE)
