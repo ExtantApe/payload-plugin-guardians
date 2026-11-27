@@ -6,14 +6,19 @@ import { configOf, GuardianError, idOf, loadUser, minorState, same } from './uti
 /** Set by the plugin while applying an approved suggestion as the minor. */
 export const APPLYING = Symbol.for('guardians.applying')
 
+/**
+ * The caller's transaction, for a read made straight through the database adapter. A Payload operation that fails
+ * rolls back the transaction it joined, even if the error is then caught; an adapter read doesn't, and runs no hooks.
+ */
+const joined = (req?: Req) => (req?.transactionID ? { req: { transactionID: req.transactionID } as never } : {})
+
 /** An active link with `guardian` guarding `minor`, read inside the caller's transaction when there is one. */
 export async function activeLink(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
   const o = configOf(payload)
-  const { totalDocs } = await payload.count({
+  const { totalDocs } = await payload.db.count({
     collection: o.guardianships as CollectionSlug,
     where: { and: [{ guardian: { equals: guardian } }, { minor: { equals: minor } }, { status: { equals: 'active' } }] },
-    overrideAccess: true,
-    ...(req?.transactionID ? { req: req as never } : {}),
+    ...joined(req),
   })
   return totalDocs > 0
 }
@@ -45,21 +50,42 @@ const UNSEEN_END = /^[\s\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]|[\s\p{
 /** An id in a form that can name someone: text with nothing unseen at its ends, or a finite number other than 0. */
 const canName = (id: unknown) => (typeof id === 'string' && id !== '' && !UNSEEN_END.test(id)) || (typeof id === 'number' && Number.isFinite(id) && id !== 0)
 
+/** `actingFor` answered, but not with an actor who has an account here: who is acting is unknown. */
+export class UnknownActor extends Error {}
+
+/** Is there an account with exactly this id? A trashed one doesn't count. */
+async function isAccount(payload: Payload, id: ID, req: Req): Promise<boolean> {
+  const users = configOf(payload).users as CollectionSlug
+  const trash = payload.collections[users]?.config.trash
+  let account: { id: ID } | null
+  try {
+    account = await payload.db.findOne<{ id: ID }>({
+      collection: users,
+      where: { and: [{ id: { equals: id } }, ...(trash ? [{ deletedAt: { exists: false } }] : [])] },
+      ...joined(req),
+    })
+  } catch (error) {
+    // A value the adapter can't read as an id is nobody's. It's turned down before any query is sent.
+    if ((error as Error)?.name === 'CastError') return false
+    throw error
+  }
+  // The account found must have exactly this id, not one the database read it as.
+  return Boolean(account) && String(account!.id) === String(id)
+}
+
 /**
  * The site's `actingFor` answer for `req`. Only null or undefined means nobody is acting for anyone (null here). Any
  * other answer must name the actor, by id or as a record with an id, and the actor must be an account in the users
  * collection, read inside the caller's transaction when there is one. Otherwise, or if that read fails, who is acting
- * is unknown: this throws, as it does when `actingFor` throws.
+ * is unknown: this throws, as it does when `actingFor` throws. The read can't roll the transaction back.
  */
 export async function actingNow(payload: Payload, req: Req): Promise<{ actor: ID; target: ID } | null> {
   const acting: unknown = await configOf(payload).actingFor(req)
   if (acting === null || acting === undefined) return null
   const { actor, target } = acting as { actor?: unknown; target: ID }
   const id = idOf(actor)
-  if (!canName(id)) throw new Error('Guardians: actingFor named no actor.')
-  const account = await loadUser(payload, id, req)
-  // The account found must have exactly this id, not one the database read it as.
-  if (!account || String(account.id) !== String(id)) throw new Error('Guardians: actingFor named an actor who isn’t an account here.')
+  if (!canName(id)) throw new UnknownActor('Guardians: actingFor named no actor.')
+  if (!(await isAccount(payload, id!, req))) throw new UnknownActor('Guardians: actingFor named an actor who isn’t an account here.')
   return { actor: id!, target }
 }
 

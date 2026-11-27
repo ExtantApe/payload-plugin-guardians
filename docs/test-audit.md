@@ -2,6 +2,24 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: no failure leaves a rolled-back transaction unseen
+
+166 tests (6 added, in `inside the caller’s transaction`). A stand-in host route begins a transaction, writes A, runs a step, writes B and commits. The saved result must never be B alone.
+
+| Promise | Test |
+| --- | --- |
+| A failing users read hook doesn't touch the transaction (A and B saved); a failing account read is passed on (neither saved) | `never leaves B saved without A…` |
+| A failed read in `actingFor` comes out of `viaGuardian` | `passes on a failure in actingFor…` |
+| `canActAs` answers no and keeps the transaction when the link can't be read | `keeps the transaction when canActAs…` |
+| A refusal the site catches, with the actor's read hook failing, keeps the transaction | `keeps the transaction through a refusal…` |
+| A failed notice inside a transaction fails the call and the decision stays pending; outside one it's passed over; an account delete fails and the account stays | `doesn’t report a decision as made…` |
+| A failing manage rule is passed on inside a transaction and is a refusal outside | `passes on a failing manage rule…` |
+| The account found must have exactly the id asked for (on a number-id site, `0x8` reads as 8) | `reads a real number id as before…` |
+
+On 6c48de3, 7 tests fail: the 6 new ones and the changed failing-lookup test. In a scratch copy, removing the exact-id comparison fails the number-id test. That closes the gap the section below lists for it. The lookup no longer uses a Payload operation. A value the adapter can't read as an id (-1 on MongoDB's ids) still counts as no account, covered by `gives an audit trail no guardian`.
+
+Gaps skipped: a transaction the database server itself ends, a host function that catches its own failed read (the README forbids it), a refusal from the record guard caught by a site (Payload rolls that back itself; the README says to end the request), and SQL.
+
 ## 2026-11-27: a named actor must be a real account
 
 160 tests (34 added).

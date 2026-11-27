@@ -41,12 +41,16 @@ export const hashCode = (secret: string, code: string) => createHash('sha256').u
 
 /**
  * Is this request a manager's? Only an answer of exactly `true` counts. If the site's rule throws, the answer is
- * no: the caller refuses (403 through the API, the plugin's own refusal in its functions), never a 500.
+ * no: the caller refuses (403 through the API, the plugin's own refusal in its functions), never a 500. Inside a
+ * transaction the error is passed on instead, because a read the rule made may have rolled it back.
  */
 export async function managerSays(payload: Payload, manage: Resolved['manage'], args: Parameters<Resolved['manage']>[0]): Promise<boolean> {
+  // Read first: a failed Payload read takes the transaction off the request.
+  const inTransaction = Boolean(args.req.transactionID)
   try {
     return (await manage(args)) === true
   } catch (error) {
+    if (inTransaction) throw error
     payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: access.manage failed, so it counts as no' })
     return false
   }
@@ -78,14 +82,20 @@ export async function emit(payload: Payload, event: Parameters<NonNullable<Resol
   await configOf(payload).onEvent?.(event)
 }
 
-/** A notice through the Notifications plugin when it's installed, else the site's own `onNotice`. Never throws. */
+/**
+ * A notice through the Notifications plugin when it's installed, else the site's own `onNotice`. One that fails is
+ * logged and passed over, except inside a transaction: there the error is passed on, because the failure may have
+ * rolled the transaction back, and the call must not look as if it worked.
+ */
 export async function notice(payload: Payload, args: { to: ID; kind: string; params?: Record<string, string>; link?: string; actor?: ID | null; req?: Req }) {
+  const inTransaction = Boolean(args.req?.transactionID)
   try {
     const notify = payload.config.custom?.notifications?.notify as ((p: Payload, i: unknown, r?: Req) => Promise<unknown>) | undefined
     if (notify) await notify(payload, { recipient: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, actor: args.actor ?? null }, args.req)
     else await configOf(payload).onNotice?.({ to: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, req: args.req })
   } catch (error) {
     payload.logger.error({ kind: args.kind, err: { name: (error as Error)?.name }, msg: 'guardians: notice not sent' })
+    if (inTransaction) throw error
   }
 }
 

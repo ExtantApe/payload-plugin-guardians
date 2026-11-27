@@ -11,10 +11,12 @@ const sides =
   (o: Resolved, fields: string[]): Access =>
   async (args) => {
     let manager: boolean
+    const inTransaction = Boolean(args.req.transactionID)
     try {
       manager = (await o.manage(args)) === true
     } catch (error) {
       args.req.payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: access.manage failed, so this read is refused' })
+      if (inTransaction) throw error
       return false
     }
     if (manager) return true

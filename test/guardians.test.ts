@@ -24,6 +24,12 @@ let applyConflicts = false
 let eventThrows = false
 let actingForMode: 'normal' | 'throws' | 'noActor' | 'answer' = 'normal'
 let actingForAnswer: unknown
+// Site code that reads through Payload with the request it was given, and the read fails.
+let usersAfterReadFails: string | null = null
+let actingForReadFails = false
+let noticeReadFails = false
+let manageReadFails = false
+const failingRead = (req: unknown) => (req as PayloadRequest).payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', overrideAccess: true, req: req as PayloadRequest })
 
 const FUTURE = '2099-01'
 const PAST = '2000-01'
@@ -70,7 +76,13 @@ beforeAll(async () => {
     db: mongooseAdapter({ url: mongo.getUri('guardians'), ensureIndexes: true }),
     admin: { user: 'users' },
     collections: [
-      { slug: 'users', auth: true, access: { read: () => true }, fields: [{ name: 'minorUntil', type: 'text' }, { name: 'role', type: 'text' }] },
+      {
+        slug: 'users',
+        auth: true,
+        access: { read: () => true },
+        hooks: { afterRead: [({ doc }) => { if (usersAfterReadFails && String(doc.id) === usersAfterReadFails) throw new Error('made-up read hook failure'); return doc }] },
+        fields: [{ name: 'minorUntil', type: 'text' }, { name: 'role', type: 'text' }],
+      },
       {
         slug: 'animals',
         access: {
@@ -110,6 +122,7 @@ beforeAll(async () => {
         },
         access: {
           manage: ({ req }) => {
+            if (manageReadFails) return failingRead(req).then(() => true)
             const role = (req.user as { role?: string } | null)?.role
             if (role === 'throws') throw new Error('made-up failure')
             // A truthy answer that isn't exactly true (a where query) doesn't make someone a manager.
@@ -120,6 +133,7 @@ beforeAll(async () => {
         actingFor: (req) => {
           // A switcher that fails, or one that says someone is acting without saying who.
           if (actingForMode === 'throws') throw new Error('made-up failure')
+          if (actingForReadFails) return failingRead(req).then(() => null)
           if (actingForMode === 'answer') return actingForAnswer as never
           const t = req.headers?.get?.('x-acting-for')
           if (actingForMode === 'noActor' && t) return { actor: null as never, target: t }
@@ -143,7 +157,10 @@ beforeAll(async () => {
           if (eventThrows) throw new Error('made-up audit failure')
           events.push({ ...e, req: undefined })
         },
-        onNotice: ({ to, kind }) => void notices.push({ to: String(to), kind }),
+        onNotice: async ({ to, kind, req }) => {
+          if (noticeReadFails) await failingRead(req ?? { payload })
+          notices.push({ to: String(to), kind })
+        },
       }),
     ],
   })
@@ -167,6 +184,10 @@ beforeEach(() => {
   applyConflicts = false
   eventThrows = false
   actingForMode = 'normal'
+  usersAfterReadFails = null
+  actingForReadFails = false
+  noticeReadFails = false
+  manageReadFails = false
 })
 
 describe('links', () => {
@@ -1184,10 +1205,10 @@ describe('decisions on an account need that person’s own session', () => {
     const staffer = await make(null, 'staff')
     actingForMode = 'answer'
     actingForAnswer = { actor: String(staffer.id), target: String(f.kid.id) }
-    const real = payload.findByID.bind(payload)
+    const real = payload.db.findOne.bind(payload.db)
     let failed = 0
-    const spy = vi.spyOn(payload, 'findByID').mockImplementation((async (args: Parameters<Payload['findByID']>[0]) => {
-      if (args.collection === 'users' && String(args.id) === String(staffer.id)) {
+    const spy = vi.spyOn(payload.db, 'findOne').mockImplementation((async (args: Parameters<Payload['db']['findOne']>[0]) => {
+      if (args.collection === 'users' && JSON.stringify(args.where).includes(String(staffer.id))) {
         failed++
         throw new Error('made-up outage')
       }
@@ -1196,7 +1217,7 @@ describe('decisions on an account need that person’s own session', () => {
     try {
       await expectAllRefused(f, (whose) => reqAs(whose))
       await expectWritesRefused(f.a, f.parent, f.kid)
-      expect(await viaGuardian(reqAs(f.parent, f.kid))).toBeNull()
+      await expect(viaGuardian(reqAs(f.parent, f.kid))).rejects.toThrow('made-up outage')
       expect(failed).toBeGreaterThan(0)
     } finally {
       spy.mockRestore()
@@ -1205,7 +1226,7 @@ describe('decisions on an account need that person’s own session', () => {
 
   it('refuses an id with something unseen at an end even if an account had exactly that id', async () => {
     // A stand-in lookup that finds any id, as a users collection with text ids could.
-    const spy = vi.spyOn(payload, 'findByID').mockImplementation((async ({ id }: { id: unknown }) => ({ id })) as never)
+    const spy = vi.spyOn(payload.db, 'findOne').mockImplementation((async ({ where }: { where: { and: [{ id: { equals: unknown } }] } }) => ({ id: where.and[0].id.equals })) as never)
     try {
       for (const id of [' a', 'a ', '\ta', 'a\r', '\u00A0a', 'a\u200B', '\u200Ea', 'a\u00AD', 'a\u2800', 'a\uE000', '\u200B']) {
         actingForMode = 'answer'
@@ -1246,7 +1267,7 @@ describe('decisions on an account need that person’s own session', () => {
         db: mongooseAdapter({ url: mongo.getUri('guardians-numbered'), ensureIndexes: true }),
         admin: { user: 'users' },
         collections: [
-          { slug: 'users', auth: true, fields: [{ name: 'id', type: 'number', required: true }] },
+          { slug: 'users', auth: true, trash: true, fields: [{ name: 'id', type: 'number', required: true }] },
           { slug: 'notes', fields: [{ name: 'keeper', type: 'relationship', relationTo: 'users' }] },
         ],
         plugins: [guardiansPlugin({ isMinor: (u) => Number(u.id) === 7, access: { manage: () => false }, actingFor: () => answer as never, records: [{ collection: 'notes', ownerField: 'keeper' }] })],
@@ -1274,11 +1295,130 @@ describe('decisions on an account need that person’s own session', () => {
       // A number no account has is unknown.
       answer = { actor: 99, target: 7 }
       expect(await write(session(kid))).toBe('suggestionRequired')
+      // The database reads '0x8' as 8, but it isn't the guardian's id: no link would be found under it.
+      answer = { actor: '0x8', target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect(await refusedCode(G.createLinkCode(numbered, { user: { ...parent, id: '0x8' } as never, req: session(kid) }))).toBe('notFound')
+      // A trashed account is no account.
+      await person(9)
+      answer = { actor: 9, target: 7 }
+      await numbered.update({ collection: 'users', id: 9, data: { deletedAt: new Date().toISOString() } as never, overrideAccess: true })
+      expect(await write(session(kid))).toBe('suggestionRequired')
       expect((await numbered.count({ collection: 'notes' as never, overrideAccess: true })).totalDocs).toBe(1)
     } finally {
       await numbered.destroy()
     }
   }, 120_000)
+
+  /**
+   * A site route in its own transaction: it writes A, takes `step`, writes B and commits. If anything throws, it rolls
+   * back. Gives what ended up saved, and what threw.
+   */
+  const hostRoute = async (user: User, actingAs: User | undefined, step: (req: PayloadRequest) => Promise<unknown>) => {
+    const what = `route-${++n}`
+    const transactionID = (await payload.db.beginTransaction!())!
+    const req = { ...reqAs(user, actingAs), transactionID, context: {} } as unknown as PayloadRequest
+    const write = (who: string) => payload.create({ collection: 'joined' as never, data: { who, what } as never, overrideAccess: true, req })
+    let threw: string | null = null
+    try {
+      await write('A')
+      await step(req)
+      await write('B')
+      await payload.db.commitTransaction(transactionID)
+    } catch (e) {
+      threw = (e as Error).message
+      await payload.db.rollbackTransaction(transactionID)
+    }
+    const { docs } = await payload.find({ collection: 'joined' as never, where: { what: { equals: what } } as never, overrideAccess: true, pagination: false })
+    return { saved: (docs as Doc[]).map((d) => d.who as string).sort(), threw }
+  }
+
+  describe('inside the caller’s transaction', () => {
+    const linked = async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      return { parent, kid }
+    }
+
+    it('never leaves B saved without A when the users read fails under viaGuardian', async () => {
+      const { parent, kid } = await linked()
+      // The site's own read hook on users fails: the account read runs no hooks, so nothing is rolled back.
+      usersAfterReadFails = String(parent.id)
+      expect(await hostRoute(parent, kid, viaGuardian)).toEqual({ saved: ['A', 'B'], threw: null })
+      usersAfterReadFails = null
+      // The database read itself fails: viaGuardian passes the error on.
+      const spy = vi.spyOn(payload.db, 'findOne').mockRejectedValueOnce(new Error('made-up outage'))
+      try {
+        expect(await hostRoute(parent, kid, viaGuardian)).toEqual({ saved: [], threw: 'made-up outage' })
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('passes on a failure in actingFor from viaGuardian, so a read it made can’t roll the transaction back unseen', async () => {
+      const { parent, kid } = await linked()
+      actingForReadFails = true
+      const out = await hostRoute(parent, kid, viaGuardian)
+      expect(out.saved).toEqual([])
+      expect(out.threw).not.toBeNull()
+    })
+
+    it('keeps the transaction when canActAs can’t read the link, even though it answers no', async () => {
+      const { parent, kid } = await linked()
+      const spy = vi.spyOn(payload.db, 'count').mockRejectedValueOnce(new Error('made-up outage'))
+      let answer: unknown
+      try {
+        expect(await hostRoute(parent, undefined, async (req) => (answer = await canActAs(payload, { actor: parent.id, target: kid.id, req })))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect(answer).toEqual({ allowed: false })
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('keeps the transaction through a refusal the site catches, with the actor’s read hook failing', async () => {
+      const { parent, kid } = await linked()
+      usersAfterReadFails = String(parent.id)
+      let code: unknown
+      // A guardian switched into the kid's account can't decide for them. The site catches that and goes on.
+      expect(await hostRoute(parent, kid, async (req) => (code = await refusedCode(G.createLinkCode(payload, { user: kid, req }))))).toEqual({ saved: ['A', 'B'], threw: null })
+      expect(code).toBe('notFound')
+    })
+
+    it('doesn’t report a decision as made when a failed notice rolled its transaction back', async () => {
+      const { parent, kid } = await linked()
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Approved' } })
+      const status = async () => ((await payload.findByID({ collection: 'guardian-requests' as never, id: request as string, overrideAccess: true })) as Doc).status
+      noticeReadFails = true
+      await expect(approveSuggestion(payload, { minor: kid, request })).rejects.toThrow()
+      expect(await status()).toBe('pending')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Gecko')
+      // With no transaction to lose, a notice that fails is still passed over.
+      await declineSuggestion(payload, { minor: kid, request })
+      expect(await status()).toBe('declined')
+      // In the site's transaction, the error reaches the site.
+      await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
+      noticeReadFails = false
+      expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).not.toBeNull()
+    })
+
+    it('passes on a failing manage rule instead of just saying no', async () => {
+      const { parent, kid } = await linked()
+      const staff = await make(null, 'staff')
+      manageReadFails = true
+      for (const step of [
+        (req: PayloadRequest) => G.setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9, req }).catch((e) => { if ((e as { code?: string }).code !== 'notAllowed') throw e }),
+        (req: PayloadRequest) => payload.find({ collection: 'guardianships' as never, where: { minor: { equals: kid.id } } as never, overrideAccess: false, user: staff, req, disableErrors: true }),
+      ]) {
+        const out = await hostRoute(staff, undefined, step)
+        expect(out.saved).toEqual([])
+        expect(out.threw).not.toBeNull()
+      }
+      // Outside a transaction it still just says no.
+      expect(await refusedCode(setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9 }))).toBe('notAllowed')
+    })
+  })
 
   it('reads an actor given as a record with an id', async () => {
     const kid = await make(FUTURE)
