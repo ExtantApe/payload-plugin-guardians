@@ -40,18 +40,31 @@ export async function canActAs(payload: Payload, args: { actor: ID | null | unde
   }
 }
 
+/** An id that names someone: text that isn't blank, or a finite number other than 0. */
+const namesSomeone = (id: unknown) => (typeof id === 'string' && id.trim() !== '') || (typeof id === 'number' && Number.isFinite(id) && id !== 0)
+
 /**
- * Who is writing: the person a site's switcher says is acting, else the signed-in account, else null (nobody signed
- * in). A switcher that says someone is acting without saying who throws, so the caller refuses.
+ * The site's `actingFor` answer for `req`. Only null or undefined means nobody is acting for anyone (null here). Any
+ * other answer must name the actor, by id or as a record with an id. One that doesn't means who is acting is unknown:
+ * this throws, as it does when `actingFor` throws.
+ */
+export async function actingNow(payload: Payload, req: Req): Promise<{ actor: ID; target: ID } | null> {
+  const acting: unknown = await configOf(payload).actingFor(req)
+  if (acting === null || acting === undefined) return null
+  const { actor, target } = acting as { actor?: unknown; target: ID }
+  const id = idOf(actor)
+  if (!namesSomeone(id)) throw new Error('Guardians: actingFor named no actor.')
+  return { actor: id!, target }
+}
+
+/**
+ * Who is writing: the person a site's switcher says is acting, else (only when it answers null or undefined) the
+ * signed-in account, else null (nobody signed in). If who is acting is unknown, this throws, so the caller refuses.
  */
 async function writer(req: Req, payload: Payload = req.payload!): Promise<ID | null> {
   const o = configOf(payload)
-  const acting = await o.actingFor(req)
-  if (acting) {
-    const actor = idOf(acting.actor)
-    if (actor === null) throw new Error('Guardians: actingFor named no actor.')
-    return actor
-  }
+  const acting = await actingNow(payload, req)
+  if (acting) return acting.actor
   const u = req.user as User | null | undefined
   return u && u.collection === o.users ? idOf(u.id) : null
 }

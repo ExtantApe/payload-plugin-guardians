@@ -2,7 +2,7 @@
 
 Guardians for Payload: link a minor's account to up to two guardians, turn a guardian's changes to the minor's records into suggestions the minor decides, and route the minor's bigger requests to a guardian.
 
-**Status:** 0.1.0 is on npm (2026-11-14). Main has changes since then that aren't released yet, listed in the changelog; one of them changes how the functions are called. 52 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, decisions refused outside the person's own session, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
+**Status:** 0.1.0 is on npm (2026-11-14). Main has changes since then that aren't released yet, listed in the changelog; one of them changes how the functions are called. 126 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, decisions refused outside the person's own session, refusals when `actingFor` doesn't say who is acting, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
 
 ## What it does
 
@@ -15,7 +15,7 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
   - Either side ends a link, and so can a manager (`endLink` with `asStaff`, checked against `access.manage`). Ended links are kept, with who ended them and why. Deleting an account ends its links (`account-deleted`), so a deleted guardian stops holding one of the minor's places. The ex-guardian's pending suggestions are withdrawn, and they stop reading the kid's requests to a guardian, including ones they decided. They can still read their own past suggestions to the kid.
 - **Decisions need the person's own session.** Every function that acts for someone takes the request (`req`) and checks it first: `createLinkCode`, `useLinkCode`, `endLink`, `setKidLimit`, `suggest`, `approveSuggestion`, `declineSuggestion`, `reopenSuggestion`, `withdrawSuggestion`, `requestApproval` and `decideApproval`.
   - The person really acting on `req`, as `actingFor` says, or the signed-in account when nobody is acting for anyone, must be the person the call names. Kid-side actions need the kid's own session.
-  - Otherwise the call is refused with that function's not-found answer (`notFound`, `badCode` for a code, `notGuardian` for `suggest`, `notAllowed` for `setKidLimit`), before anything is written. That covers someone else acting for them, a missing `req`, nobody signed in, another person's session, and an `actingFor` that throws or names no actor.
+  - Otherwise the call is refused with that function's not-found answer (`notFound`, `badCode` for a code, `notGuardian` for `suggest`, `notAllowed` for `setKidLimit`), before anything is written. That covers someone else acting for them, a missing `req`, nobody signed in, another person's session, an `actingFor` that throws, and any answer from it other than null or undefined that names no actor.
   - A guardian switched into the kid's account can still `suggest` in their own name.
   - Pass the route's own request: `await declineSuggestion(payload, { minor: req.user, request, req })`.
 - **Coming of age.** `isMinor` (yours, for example from Age Gate's `minorUntil`) is checked at every use, so access stops the moment someone is an adult. `endComeOfAge(payload)`, daily, ends the links and tells both sides. History stays.
@@ -26,9 +26,10 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
     - **Bulk updates** (by `where`) on these collections are refused for anyone who is an active guardian, and for anyone the plugin can't check. Payload doesn't roll back one document of a bulk update, so they can't be checked safely. Guardians change records one at a time.
     - An owner field with its own `beforeChange` hook stops the site at start-up, because field hooks run after the last check.
     - Site code that writes with `disableTransaction: true` gets past the after-write check, though not the `beforeChange` ones.
-    - If the plugin can't tell who is writing (including an `actingFor` that says someone is acting but not who), or can't read the owner, it refuses.
-    - Your own jobs, with nobody signed in, aren't stopped.
-  - **`actingFor` is required.** If your site lets one account act as another (a switcher, or anything that changes `req.user` to the kid), it must say who is really acting, or a guardian acting as the kid would look like the kid. Return null when nobody is acting for anyone.
+    - If the plugin can't tell who is writing (an `actingFor` that throws, or gives an answer other than null or undefined that names no actor), or can't read the owner, it refuses.
+    - Your own jobs, with nobody signed in, aren't stopped, as long as `actingFor` answers null or undefined for them.
+  - **`actingFor` is required.** If your site lets one account act as another (a switcher, or anything that changes `req.user` to the kid), it must say who is really acting, or a guardian acting as the kid would look like the kid. Return null or undefined when nobody is acting for anyone. Nothing else means that: `false`, `0`, `''`, `NaN`, `{}` or any other answer that names no actor counts as unknown, and is refused. The actor is a user's id, or a record with an `id`, as non-blank text or a number other than 0 (turn a database id object into text first). Watch for shortcuts such as `return switched && { actor, target }`, which can answer `false` or `''`.
+  - **What the check can see.** It only sees account switches that your `actingFor` reports. It can't see a child's API key or token held by someone else, a shared login, or another impersonation tool (a masquerade plugin, for example) unless you report it through `actingFor`. Without that report, those requests look like the signed-in account's own.
   - **Owner fields** must be a single relationship to your users collection, or a text id. Anything else stops the site at start-up.
   - **`suggest`** stores the change instead, with the real time. Nothing changes until the minor acts. The change can be up to 64 KB as JSON; a bigger one is refused (`tooLarge`).
   - **`approveSuggestion`** applies it as the minor, with the minor's own access, in one transaction. For a new record, the time it was suggested goes into your `timeField`, for example when the animal was fed. An edit keeps the record's own time.
@@ -71,7 +72,7 @@ import { guardiansPlugin, viaGuardian } from '@extantape/payload-plugin-guardian
 guardiansPlugin({
   isMinor: (user) => typeof user.minorUntil === 'string' && user.minorUntil > new Date().toISOString().slice(0, 7), // required
   access: { manage: ({ req }) => req.user?.role === 'admin' }, // required
-  actingFor: (req) => mySwitcher(req), // { actor, target } while someone acts for another account
+  actingFor: (req) => mySwitcher(req), // { actor, target } while someone acts for another account, else null or undefined
   records: [
     { collection: 'animals', ownerField: 'keeper' },
     { collection: 'weights', ownerField: 'keeper', timeField: 'weighedAt' },

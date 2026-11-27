@@ -42,13 +42,19 @@ export type GuardianEvent = {
   req?: Req
 }
 
+type ActingFor = { actor: ID; target: ID } | null | undefined
+
 export type GuardiansOptions = {
   /** Who is a minor now. Required. Throwing counts as a minor for refusals and as not linkable. */
   isMinor: (user: User, ctx: { now: Date }) => boolean | Promise<boolean>
   /** Who sees every link and request, and ends links as staff. Required; only an answer of exactly true counts. */
   access: { manage: Access }
-  /** Who is acting for whom on this request: the site's switcher (Hats, or its own). Null when acting as themselves. */
-  actingFor: (req: Req) => { actor: ID; target: ID } | null | Promise<{ actor: ID; target: ID } | null>
+  /**
+   * Who is acting for whom on this request: the site's switcher (Hats, or its own). Only null or undefined means
+   * nobody is acting for anyone. Any other answer must name the actor (an id, or a record with one; blank text, 0 and
+   * NaN name nobody), or the plugin counts who is acting as unknown and refuses.
+   */
+  actingFor: (req: Req) => ActingFor | Promise<ActingFor>
   /** Collections holding a minor's own records. */
   records?: RecordCollection[]
   /** Kinds of request a minor sends to a guardian. */

@@ -22,7 +22,8 @@ let isMinorThrows = false
 let applyThrows = false
 let applyConflicts = false
 let eventThrows = false
-let actingForMode: 'normal' | 'throws' | 'noActor' = 'normal'
+let actingForMode: 'normal' | 'throws' | 'noActor' | 'answer' = 'normal'
+let actingForAnswer: unknown
 
 const FUTURE = '2099-01'
 const PAST = '2000-01'
@@ -119,6 +120,7 @@ beforeAll(async () => {
         actingFor: (req) => {
           // A switcher that fails, or one that says someone is acting without saying who.
           if (actingForMode === 'throws') throw new Error('made-up failure')
+          if (actingForMode === 'answer') return actingForAnswer as never
           const t = req.headers?.get?.('x-acting-for')
           if (actingForMode === 'noActor' && t) return { actor: null as never, target: t }
           return t && req.user ? { actor: req.user.id, target: t } : null
@@ -895,7 +897,7 @@ describe('the final security read', () => {
 
 describe('decisions on an account need that person’s own session', () => {
   // Every row of the plugin's collections and the site's, and every event and notice: a refusal changes none of them.
-  const WATCHED = ['guardianships', 'guardian-codes', 'guardian-requests', 'joined', 'animals']
+  const WATCHED = ['guardianships', 'guardian-codes', 'guardian-requests', 'joined', 'animals', 'diary']
   const snapshot = async () =>
     JSON.stringify({
       rows: await Promise.all(WATCHED.map(async (c) => (await payload.find({ collection: c as never, pagination: false, sort: 'id', overrideAccess: true, depth: 0 })).docs)),
@@ -1013,5 +1015,117 @@ describe('decisions on an account need that person’s own session', () => {
     await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
     expect(await refusedCode(decideApproval(payload, { guardian: parent, request, approve: true }))).toBe('notFound')
     expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: request as string, overrideAccess: true })) as Doc).status).toBe('pending')
+  })
+
+  // Answers that are neither null nor undefined and name no actor.
+  const UNKNOWN: [string, unknown][] = [
+    ['false', false],
+    ['0', 0],
+    ['an empty string', ''],
+    ['NaN', Number.NaN],
+    ['an empty object', {}],
+    ['true', true],
+    ['a number', 1],
+    ['a string', 'someone'],
+    ['an empty array', []],
+    ['only a target', { target: 'someone' }],
+    ['a null actor', { actor: null }],
+    ['an undefined actor', { actor: undefined }],
+    ['a false actor', { actor: false }],
+    ['a true actor', { actor: true }],
+    ['a 0 actor', { actor: 0 }],
+    ['a NaN actor', { actor: Number.NaN }],
+    ['an endless-number actor', { actor: Number.POSITIVE_INFINITY }],
+    ['an empty-string actor', { actor: '' }],
+    ['a blank actor', { actor: '  ' }],
+    ['an empty-object actor', { actor: {} }],
+    ['an actor with an empty id', { actor: { id: '' } }],
+    ['an actor with a false id', { actor: { id: false } }],
+    ['an actor with an object for an id', { actor: { id: {} } }],
+  ]
+
+  describe.each(UNKNOWN)('when actingFor answers %s, who is acting is unknown', (_, answer) => {
+    const unknown = () => {
+      actingForMode = 'answer'
+      actingForAnswer = answer
+    }
+
+    it('refuses every decision and writes nothing', async () => {
+      const f = await family()
+      unknown()
+      await expectAllRefused(f, (whose) => reqAs(whose))
+    })
+
+    it('refuses every write to a kid’s records, and a guardian’s bulk update, and writes nothing', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const a = await animal(kid)
+      await payload.create({ collection: 'diary' as never, data: { keeper: kid.id, text: 'Before' } as never, overrideAccess: true })
+      unknown()
+      // The guardian's own session, and the kid's: with who is acting unknown, the kid's could be anyone's.
+      for (const [session, user] of [['guardian', parent], ['kid', kid]] as const) {
+        const req = () => reqAs(user)
+        const writes: [string, () => Promise<unknown>][] = [
+          ['create', () => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'x' } as never, overrideAccess: true, req: req() })],
+          ['update', () => payload.update({ collection: 'animals' as never, id: a.id, data: { name: 'x' } as never, overrideAccess: true, req: req() })],
+          ['delete', () => payload.delete({ collection: 'animals' as never, id: a.id, overrideAccess: true, req: req() })],
+          ['bulk update', () => payload.update({ collection: 'diary' as never, where: { keeper: { equals: kid.id } } as never, data: { text: 'x' } as never, overrideAccess: true, req: req() })],
+        ]
+        for (const [name, write] of writes) {
+          const before = await snapshot()
+          expect.soft(await refusedCode(write()), `${session} ${name}`).toBe('suggestionRequired')
+          expect.soft(await snapshot(), `${session} ${name} wrote something`).toBe(before)
+        }
+      }
+    })
+
+    it('gives an audit trail no guardian', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      unknown()
+      expect(await viaGuardian(reqAs(parent, kid))).toBeNull()
+    })
+  })
+
+  describe.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('when actingFor answers %s, nobody is acting for anyone', (_, answer) => {
+    const nobody = () => {
+      actingForMode = 'answer'
+      actingForAnswer = answer
+    }
+
+    it('lets each person decide from their own session, and refuses someone else’s', async () => {
+      const f = await family()
+      nobody()
+      await expectAllRefused(f, () => reqAs(f.stranger))
+      await G.approveSuggestion(payload, { minor: f.kid, request: f.pending, req: reqAs(f.kid) })
+      await G.decideApproval(payload, { guardian: f.parent, request: f.asked, approve: false, req: reqAs(f.parent) })
+      expect((await G.createLinkCode(payload, { user: f.kid, req: reqAs(f.kid) })).role).toBe('minor')
+      expect(await viaGuardian(reqAs(f.parent))).toBeNull()
+    })
+
+    it('checks record writes by the signed-in account, and leaves the site’s own jobs alone', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const a = await animal(kid)
+      nobody()
+      const update = (name: string, req?: PayloadRequest) => payload.update({ collection: 'animals' as never, id: a.id, data: { name } as never, overrideAccess: true, ...(req ? { req } : {}) })
+      expect(await refusedCode(update('Guardian', reqAs(parent)))).toBe('suggestionRequired')
+      expect(await refusedCode(update('Kid', reqAs(kid)))).toBe('ok')
+      expect(await refusedCode(update('Job'))).toBe('ok')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Job')
+    })
+  })
+
+  it('reads an actor given as a record with an id', async () => {
+    const kid = await make(FUTURE)
+    actingForMode = 'answer'
+    actingForAnswer = { actor: { id: kid.id }, target: kid.id }
+    expect((await G.createLinkCode(payload, { user: kid, req: reqAs(kid) })).role).toBe('minor')
   })
 })

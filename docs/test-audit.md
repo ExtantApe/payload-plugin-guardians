@@ -2,6 +2,24 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: only null or undefined means nobody is acting
+
+126 tests (74 added).
+
+| Promise | Test |
+| --- | --- |
+| Each of 23 answers that name no actor is refused by every function that acts for someone, with nothing written | `when actingFor answers …, who is acting is unknown > refuses every decision…` |
+| The same answers refuse a create, update, delete and bulk update on a kid's records, from the guardian's session and the kid's, with nothing written | `… > refuses every write to a kid’s records…` |
+| `viaGuardian` gives null for them | `… > gives an audit trail no guardian` |
+| null and undefined leave each person's own session working, others refused, the record guard on the signed-in account, and the site's jobs running | `when actingFor answers null/undefined, nobody is acting for anyone` (2 each) |
+| An actor given as a record with an id is read | `reads an actor given as a record with an id` |
+
+On f27b0d9, 17 of these fail: both refusal tests for `false`, `0`, `''` and `NaN`, and the record writes for nine answers with an unusable actor. The rest were already refused there and are kept as coverage.
+
+Every reader of `actingFor` (the functions' session check, the record guard, the bulk guard and `viaGuardian`) goes through `actingNow`. A throw is covered by `refuses when who is acting can’t be told` and `refuses when it can’t tell who is writing` for the record guard.
+
+Gaps skipped: whether a named actor is a real account (the plugin checks the form of the id only), and no new mutation check.
+
 ## 2026-11-27: decisions need the person's own session
 
 52 tests. Promises and the tests that prove them, in `decisions on an account need that person’s own session`:
