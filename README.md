@@ -2,17 +2,22 @@
 
 Guardians for Payload: link a minor's account to up to two guardians, turn a guardian's changes to the minor's records into suggestions the minor decides, and route the minor's bigger requests to a guardian.
 
-**Status:** 0.1.0 is on npm (2026-11-14). 46 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
+**Status:** 0.1.0 is on npm (2026-11-14). Main has changes since then that aren't released yet, listed in the changelog; one of them changes how the functions are called. 52 tests pass against Payload 3.92 with an in-memory MongoDB replica set. They cover links and every refusal, decisions refused outside the person's own session, a race for the last place, canActAs, guardian writes refused on every path, suggestions from start to finish, requests with the first decision winning, coming of age, deleted accounts, races between two decisions, access and events. Not tested: GraphQL, a real role switcher (the tests stand in for one with a header), and uploads on a listed collection. No site uses it yet, and none will turn it on before a legal review of minors and guardian consent.
 
 ## What it does
 
 - **Links, by a code handed over in person.**
   - Either side makes a code in their own account (`createLinkCode`): 12 characters, single use, 7 days. The other side enters it, signed in (`useLinkCode`), and the link is active.
-  - Nobody searches for an account by email or name, so nobody can learn whether an address belongs to a minor. A wrong, used or expired code gets the same answer.
+  - Nobody searches for an account by email or name, so nobody can learn whether an address belongs to a minor. A wrong, used or expired code gets the same answer (`badCode`), and so does a code that would break one of the rules below. The person entering a code learns nothing about who made it.
   - Rules: a guardian is an adult and a minor is a minor, both known for certain (if `isMinor` can't tell, there's no link). You can't link to yourself, or link twice, even with two codes at once. A minor has at most 2 active guardians. A guardian has at most 5 kids, unless a manager raises it with `setKidLimit` (never below the default).
   - The limits hold under a race: the link is written, then counted in a fixed order, and one past the limit is removed at once.
   - **Who becomes a guardian:** any adult a minor gives their code to, or any adult whose code a minor enters. Handing it over "in person" is your site's advice, not something the plugin can check. So every new link is announced to both sides and to the minor's existing guardians, who can end a link they don't recognise.
   - Either side ends a link, and so can a manager (`endLink` with `asStaff`, checked against `access.manage`). Ended links are kept, with who ended them and why. Deleting an account ends its links (`account-deleted`), so a deleted guardian stops holding one of the minor's places. The ex-guardian's pending suggestions are withdrawn, and they stop reading the kid's requests to a guardian, including ones they decided. They can still read their own past suggestions to the kid.
+- **Decisions need the person's own session.** Every function that acts for someone takes the request (`req`) and checks it first: `createLinkCode`, `useLinkCode`, `endLink`, `setKidLimit`, `suggest`, `approveSuggestion`, `declineSuggestion`, `reopenSuggestion`, `withdrawSuggestion`, `requestApproval` and `decideApproval`.
+  - The person really acting on `req`, as `actingFor` says, or the signed-in account when nobody is acting for anyone, must be the person the call names. Kid-side actions need the kid's own session.
+  - Otherwise the call is refused with that function's not-found answer (`notFound`, `badCode` for a code, `notGuardian` for `suggest`, `notAllowed` for `setKidLimit`), before anything is written. That covers someone else acting for them, a missing `req`, nobody signed in, another person's session, and an `actingFor` that throws or names no actor.
+  - A guardian switched into the kid's account can still `suggest` in their own name.
+  - Pass the route's own request: `await declineSuggestion(payload, { minor: req.user, request, req })`.
 - **Coming of age.** `isMinor` (yours, for example from Age Gate's `minorUntil`) is checked at every use, so access stops the moment someone is an adult. `endComeOfAge(payload)`, daily, ends the links and tells both sides. History stays.
 - **`canActAs(payload, { actor, target })`:** `self`, `guardian` (an active link, the actor known to be an adult, and the target known to be a minor), or no. Any error, or an age that can't be told, is no. Use it in your access rules. Hats links, one person's own accounts, are your own check.
 - **The kid always decides.** List the collections that hold a minor's records, with their owner field:
@@ -21,7 +26,7 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
     - **Bulk updates** (by `where`) on these collections are refused for anyone who is an active guardian, and for anyone the plugin can't check. Payload doesn't roll back one document of a bulk update, so they can't be checked safely. Guardians change records one at a time.
     - An owner field with its own `beforeChange` hook stops the site at start-up, because field hooks run after the last check.
     - Site code that writes with `disableTransaction: true` gets past the after-write check, though not the `beforeChange` ones.
-    - If the plugin can't tell who is writing, or can't read the owner, it refuses.
+    - If the plugin can't tell who is writing (including an `actingFor` that says someone is acting but not who), or can't read the owner, it refuses.
     - Your own jobs, with nobody signed in, aren't stopped.
   - **`actingFor` is required.** If your site lets one account act as another (a switcher, or anything that changes `req.user` to the kid), it must say who is really acting, or a guardian acting as the kid would look like the kid. Return null when nobody is acting for anyone.
   - **Owner fields** must be a single relationship to your users collection, or a text id. Anything else stops the site at start-up.
@@ -33,7 +38,7 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
   - The guardian who made a suggestion can withdraw it while it's pending. `pendingCount` gives the kid's badge.
 - **Requests from the minor to a guardian.** You define the kinds (joining a project, a purchase), each with an `apply` and an optional expiry.
   - `requestApproval` tells every active guardian, and each of them can read it. Tell the kid it goes to their guardian before calling it.
-  - `decideApproval`: the first decision wins, and the other gets `notPending` (409), even when both arrive at once. If a decision fails on a write conflict about something else, and the request is still pending, the answer is `busy` (409): That didn’t go through. Please try again. Approving runs `apply` as the minor, in the same transaction, so a failed `apply` leaves the request pending. An expired request is marked expired and can't be approved.
+  - `decideApproval`: the first decision wins, and the other gets `notPending` (409), even when both arrive at once. If a decision fails on a write conflict about something else, and the request is still pending, the answer is `busy` (409): That didn’t go through. Please try again. Approving runs `apply` as the minor, in the same transaction, so a failed `apply` leaves the request pending. An expired request is marked expired and can't be approved. Someone who can't decide it (the kid came of age, say) gets `notFound`, and the request is left as it was.
 - **Notices** go through the Notifications plugin when it's installed (the plugin registers its kinds itself, with no import), else your `onNotice`. They carry no names or ages.
 - **Events** (`onEvent`) for every link, suggestion and decision, with references only: never the suggested data or ages. For your audit trail's `via`, `viaGuardian(req)` gives `{ kind: 'guardian', id }` when a guardian acts for a minor.
 - **Access:**
@@ -82,7 +87,7 @@ Build the collections' indexes before first use. Run `endComeOfAge` and `pruneLi
 
 ## Limits
 
-- A code is used up even if the link is then refused, for example because the limit was reached. Make a new one.
+- A code is used up even if the link is then refused, for example because the limit was reached. Make a new one. The answer doesn't say which rule refused it, so your page can suggest the common reasons: the code is old, or it was meant for someone else.
 - Your pages decide what a guardian sees of the kid's account. The plugin stops their writes to the listed records and answers `canActAs`. It doesn't hide anything else.
 - Second-account signals (the same email domain or device as a linked minor) are your own site's job.
 - MongoDB with transactions (a replica set). Without transactions, approving and deciding refuse rather than half-apply.

@@ -1,5 +1,6 @@
 import type { CollectionAfterDeleteHook, CollectionSlug, Payload, Where } from 'payload'
 
+import { ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
 import { asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, same, sys } from './util.js'
 
@@ -8,10 +9,11 @@ type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-expl
 /**
  * A code the signed-in person hands over in person, so the other side can link to them. Nobody looks anyone up by
  * email or name. The creator's side comes from who they are: a minor makes a code for a guardian, an adult for a
- * minor. Returned once; only its hash is kept.
+ * minor. Returned once; only its hash is kept. Made from the person's own session only (`req`).
  */
-export async function createLinkCode(payload: Payload, args: { user: User; req?: Req }): Promise<{ code: string; expiresAt: string; role: 'guardian' | 'minor' }> {
+export async function createLinkCode(payload: Payload, args: { user: User; req: Req }): Promise<{ code: string; expiresAt: string; role: 'guardian' | 'minor' }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notFound', 'That account wasn’t found.', 404))
   const since = new Date(Date.now() - DAY).toISOString()
   const made = await payload.count({ collection: o.codes as CollectionSlug, where: { and: [{ creator: { equals: args.user.id } }, { createdAt: { greater_than: since } }] }, overrideAccess: true })
   if (made.totalDocs >= o.codesPerDay) throw new GuardianError('tooMany', 'That’s a lot of codes today. Please try again tomorrow.', 429)
@@ -22,7 +24,8 @@ export async function createLinkCode(payload: Payload, args: { user: User; req?:
   return { code, expiresAt, role }
 }
 
-const BAD_CODE = () => new GuardianError('badCode', 'That code didn’t work. It may have expired or been used. Ask for a new one.')
+/** One answer for every code that doesn't make a link, so the person entering it learns nothing about who made it. */
+const BAD_CODE = () => new GuardianError('badCode', 'That code didn’t work. It may have expired or been used, or this link isn’t allowed. Ask for a new one.')
 
 /** Every rule for a new link, read inside the transaction. Throws the first that fails. */
 async function checkRules(payload: Payload, guardian: User, minor: User, req: Req) {
@@ -50,10 +53,13 @@ async function kidLimit(payload: Payload, guardian: ID): Promise<number> {
  * The other side enters the code, signed in. The code is claimed with a conditional write, so only one person can
  * use it. The link is made, then the limits are counted including it, ordered by time: under a race, a link past a
  * limit is ended at once with nothing else changed, so two people can't both take the last place. An expired,
- * used or unknown code gets the same answer.
+ * used or unknown code gets the same answer, and so does every rule a link breaks after the code is claimed (an
+ * adult's code entered by an adult, a full limit, and so on): the person entering it learns nothing about who made
+ * it. A refused code is used up. Entered from the person's own session only (`req`).
  */
-export async function useLinkCode(payload: Payload, args: { user: User; code: unknown; req?: Req }): Promise<{ guardianship: ID }> {
+export async function useLinkCode(payload: Payload, args: { user: User; code: unknown; req: Req }): Promise<{ guardianship: ID }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, BAD_CODE)
   const code = normalCode(args.code)
   if (code.length !== 12) throw BAD_CODE()
   const hash = hashCode(payload.secret, code)
@@ -68,7 +74,18 @@ export async function useLinkCode(payload: Payload, args: { user: User; code: un
   if (!creator) throw BAD_CODE()
   const guardian = found.role === 'guardian' ? creator : args.user
   const minor = found.role === 'guardian' ? args.user : creator
-  await checkRules(payload, guardian, minor, args.req ?? {})
+  try {
+    return await makeLink(payload, guardian, minor, args)
+  } catch (error) {
+    if (error instanceof GuardianError) throw BAD_CODE()
+    throw error
+  }
+}
+
+/** Makes the link once the code is claimed. Any rule it breaks throws, and useLinkCode answers badCode for all. */
+async function makeLink(payload: Payload, guardian: User, minor: User, args: { user: User; req: Req }): Promise<{ guardianship: ID }> {
+  const o = configOf(payload)
+  await checkRules(payload, guardian, minor, args.req)
 
   const now = new Date().toISOString()
   const link = (await payload.create({ collection: o.guardianships as CollectionSlug, data: { guardian: guardian.id, minor: minor.id, status: 'active', startedAt: now, madeBy: args.user.id } as never, ...sys })) as Doc
@@ -96,9 +113,10 @@ export async function useLinkCode(payload: Payload, args: { user: User; code: un
   return { guardianship: link.id }
 }
 
-/** Ends a link: either side, or a manager (`asStaff`). Kept, with who ended it and why. */
-export async function endLink(payload: Payload, args: { user: User; guardianship: ID; asStaff?: boolean; req?: Req }): Promise<void> {
+/** Ends a link: either side, or a manager (`asStaff`), from their own session (`req`). Kept, with who ended it and why. */
+export async function endLink(payload: Payload, args: { user: User; guardianship: ID; asStaff?: boolean; req: Req }): Promise<void> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notFound', 'That link wasn’t found.', 404))
   // Staff means the manage rule says so for this request, not just the flag.
   if (args.asStaff && !(await managerSays(payload, o.manage, { req: { ...asReq(payload, args.req), user: args.user } } as never))) throw new GuardianError('notFound', 'That link wasn’t found.', 404)
   const link = (await payload.findByID({ collection: o.guardianships as CollectionSlug, id: args.guardianship, ...sys, disableErrors: true })) as Doc | null
@@ -178,9 +196,10 @@ async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: 
   await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
 }
 
-/** A manager raises one guardian's kid limit (it never goes below the default). Checked with the manage rule. */
-export async function setKidLimit(payload: Payload, args: { user: User; guardian: ID; limit: number; req?: Req }): Promise<void> {
+/** A manager raises one guardian's kid limit (it never goes below the default), from their own session. Checked with the manage rule. */
+export async function setKidLimit(payload: Payload, args: { user: User; guardian: ID; limit: number; req: Req }): Promise<void> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notAllowed', 'Only staff can change a guardian’s limit.', 403))
   if (!(await managerSays(payload, o.manage, { req: { ...asReq(payload, args.req), user: args.user } } as never))) throw new GuardianError('notAllowed', 'Only staff can change a guardian’s limit.', 403)
   if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50) throw new GuardianError('badLimit', 'A limit is a whole number from 1 to 50.')
   const links = (await payload.find({ collection: o.guardianships as CollectionSlug, where: { guardian: { equals: args.guardian } }, pagination: false, ...sys })).docs as Doc[]

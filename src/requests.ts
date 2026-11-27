@@ -1,6 +1,6 @@
 import type { CollectionSlug, Payload, PayloadRequest, Where } from 'payload'
 
-import { activeLink, APPLYING, canActAs } from './act.js'
+import { APPLYING, canActAs, ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
 import { asReq, configOf, DAY, emit, GuardianError, idOf, loadUser, minorNow, notice, same, sys, transaction } from './util.js'
 
@@ -40,8 +40,10 @@ async function move(payload: Payload, id: ID, from: string, data: Doc, req?: Req
  * A guardian suggests a change to their linked minor's record. Nothing changes until the minor approves. The data
  * and the real time are kept, so approving later applies it as it was meant.
  */
-export async function suggest(payload: Payload, args: { guardian: User; minor: ID; collection: string; operation: 'create' | 'update' | 'delete'; id?: ID; data?: Record<string, unknown>; summary?: string; req?: Req }): Promise<{ request: ID }> {
+export async function suggest(payload: Payload, args: { guardian: User; minor: ID; collection: string; operation: 'create' | 'update' | 'delete'; id?: ID; data?: Record<string, unknown>; summary?: string; req: Req }): Promise<{ request: ID }> {
   const o = configOf(payload)
+  // The guardian, in their own name: from their own session, or switched into the kid's account as themselves.
+  await ownSession(payload, args.req, args.guardian, () => new GuardianError('notGuardian', 'You aren’t this account’s guardian.', 403))
   const list = o.records.find((r) => r.collection === args.collection)
   if (!list) throw new GuardianError('notARecord', 'That isn’t something a guardian can suggest changes to.')
   if (!['create', 'update', 'delete'].includes(args.operation)) throw new GuardianError('badOperation', 'Suggest a create, an update or a delete.')
@@ -93,8 +95,9 @@ export async function suggest(payload: Payload, args: { guardian: User; minor: I
  * the time it was suggested in the record's time field. If the record changed since, approving needs `replace`
  * ("This replaces what you entered"). A record deleted since can't be approved (`gone`).
  */
-export async function approveSuggestion(payload: Payload, args: { minor: User; request: ID; replace?: boolean; req?: Req }): Promise<{ applied: ID | null }> {
+export async function approveSuggestion(payload: Payload, args: { minor: User; request: ID; replace?: boolean; req: Req }): Promise<{ applied: ID | null }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.minor, NOT_FOUND)
   return transaction(payload, args.req, async (tx) => {
     const r = await load(payload, args.request, tx)
     if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
@@ -128,8 +131,9 @@ export async function approveSuggestion(payload: Payload, args: { minor: User; r
   }, stillPending(payload, args.request))
 }
 
-/** The minor declines: kept, never deleted, and can be reopened. */
-export async function declineSuggestion(payload: Payload, args: { minor: User; request: ID; req?: Req }) {
+/** The minor declines, from their own session: kept, never deleted, and can be reopened. */
+export async function declineSuggestion(payload: Payload, args: { minor: User; request: ID; req: Req }) {
+  await ownSession(payload, args.req, args.minor, NOT_FOUND)
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'declined', decidedAt: new Date().toISOString(), decidedBy: args.minor.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
@@ -137,16 +141,18 @@ export async function declineSuggestion(payload: Payload, args: { minor: User; r
   await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'declined' }, req: args.req })
 }
 
-/** The minor reopens a declined suggestion: it's back on their list to decide again. */
-export async function reopenSuggestion(payload: Payload, args: { minor: User; request: ID; req?: Req }) {
+/** The minor reopens a declined suggestion, from their own session: it's back on their list to decide again. */
+export async function reopenSuggestion(payload: Payload, args: { minor: User; request: ID; req: Req }) {
+  await ownSession(payload, args.req, args.minor, NOT_FOUND)
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'declined', { status: 'pending', decidedAt: null, decidedBy: null }))) throw new GuardianError('notDeclined', 'Only a declined suggestion can be reopened.')
   await emit(payload, { type: 'suggestion-reopened', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: args.req })
 }
 
-/** The guardian who suggested it withdraws it while it's pending. */
-export async function withdrawSuggestion(payload: Payload, args: { guardian: User; request: ID; req?: Req }) {
+/** The guardian who suggested it withdraws it while it's pending, in their own name. */
+export async function withdrawSuggestion(payload: Payload, args: { guardian: User; request: ID; req: Req }) {
+  await ownSession(payload, args.req, args.guardian, NOT_FOUND)
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.guardian, args.guardian.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'withdrawn', decidedAt: new Date().toISOString(), decidedBy: args.guardian.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
@@ -166,8 +172,9 @@ export async function pendingCount(payload: Payload, minor: ID): Promise<number>
  * A minor asks a guardian to approve something outside their records (joining a project, a purchase). Show the kid
  * that it goes to their guardian before calling this. Every active guardian is told; the first decision wins.
  */
-export async function requestApproval(payload: Payload, args: { minor: User; kind: string; summary?: string; ref?: string; req?: Req }): Promise<{ request: ID }> {
+export async function requestApproval(payload: Payload, args: { minor: User; kind: string; summary?: string; ref?: string; req: Req }): Promise<{ request: ID }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.minor, NOT_FOUND)
   const kind = o.approvals[args.kind]
   if (!kind) throw new GuardianError('unknownKind', 'That isn’t something to ask a guardian about.')
   if (!(await minorNow(payload, args.minor))) throw new GuardianError('notMinor', 'Only an account with a guardian can ask one.')
@@ -198,12 +205,15 @@ export async function requestApproval(payload: Payload, args: { minor: User; kin
  * A guardian decides. Approving runs the kind's `apply` as the minor, in the same transaction as the decision, so
  * a failed `apply` leaves the request pending. The first decision wins; an expired request can't be approved.
  */
-export async function decideApproval(payload: Payload, args: { guardian: User; request: ID; approve: boolean; req?: Req }): Promise<void> {
+export async function decideApproval(payload: Payload, args: { guardian: User; request: ID; approve: boolean; req: Req }): Promise<void> {
   const o = configOf(payload)
-  // An expired request is marked so before the decision's transaction, so the mark isn't rolled back with it.
+  await ownSession(payload, args.req, args.guardian, NOT_FOUND)
+  // An expired request is marked so before the decision's transaction, so the mark isn't rolled back with it. Only
+  // a guardian who may decide it now marks it: anyone else gets not found below, and the request stays as it was.
   const before = await load(payload, args.request)
   if (before?.direction === 'to-guardian' && before.status === 'pending' && before.expiresAt && new Date(before.expiresAt).getTime() < Date.now()) {
-    if (await activeLink(payload, args.guardian.id, idOf(before.minor)!)) {
+    const act = await canActAs(payload, { actor: args.guardian.id, target: idOf(before.minor) })
+    if (act.allowed && act.via === 'guardian') {
       await move(payload, before.id, 'pending', { status: 'expired' })
       throw new GuardianError('expired', 'This request has expired. They can ask again.')
     }

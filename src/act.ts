@@ -40,13 +40,41 @@ export async function canActAs(payload: Payload, args: { actor: ID | null | unde
   }
 }
 
-/** Who is writing: the person a site's switcher says is acting, else the signed-in account. */
-async function writer(req: Req): Promise<ID | null> {
-  const o = configOf(req.payload!)
-  const acting = await o.actingFor?.(req)
-  if (acting) return idOf(acting.actor)
+/**
+ * Who is writing: the person a site's switcher says is acting, else the signed-in account, else null (nobody signed
+ * in). A switcher that says someone is acting without saying who throws, so the caller refuses.
+ */
+async function writer(req: Req, payload: Payload = req.payload!): Promise<ID | null> {
+  const o = configOf(payload)
+  const acting = await o.actingFor(req)
+  if (acting) {
+    const actor = idOf(acting.actor)
+    if (actor === null) throw new Error('Guardians: actingFor named no actor.')
+    return actor
+  }
   const u = req.user as User | null | undefined
-  return u && u.collection === o.users ? u.id : null
+  return u && u.collection === o.users ? idOf(u.id) : null
+}
+
+/**
+ * A decision on someone's own account needs their own session: the person really acting on `req` must be `user`,
+ * with nobody else acting for them. Refused with `refusal` (each function's not-found answer, so nothing is learned)
+ * when someone else is acting for them, when `req` is missing or nobody is signed in on it, when it's another
+ * person's session, or when who is acting can't be told. Called before anything is read for or written.
+ */
+export async function ownSession(payload: Payload, req: Req | undefined, user: User | null | undefined, refusal: () => Error): Promise<void> {
+  let ok = false
+  try {
+    const o = configOf(payload)
+    const id = idOf(user?.id)
+    // The account given must be one of the site's users, as far as it says.
+    const fromUsers = user?.collection === undefined || user.collection === o.users
+    ok = Boolean(req && id !== null && fromUsers && same(await writer(req, payload), id))
+  } catch (error) {
+    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: couldn’t tell who is acting, so it said no' })
+    ok = false
+  }
+  if (!ok) throw refusal()
 }
 
 /**

@@ -2,6 +2,26 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: decisions need the person's own session
+
+52 tests. Promises and the tests that prove them, in `decisions on an account need that person’s own session`:
+
+| Promise | Test |
+| --- | --- |
+| Every function that acts for someone (11) refuses while someone else acts for that person, with its not-found answer, and writes nothing (plugin rows, the site's records, events and notices are compared before and after) | `refuses every decision while someone else acts…` |
+| The same with no `req`, nobody signed in, another person's session, or an account from another sign-in collection | `refuses when there is no session, or it is someone else’s` |
+| Fails closed when `actingFor` throws or names no actor | `refuses when who is acting can’t be told` |
+| The record guard refuses when `actingFor` names no actor | `refuses a write to a kid’s record when the switcher says someone is acting but not who` |
+| Each function still works from the person's own session; a guardian switched into the kid's account suggests in their own name | `still works from each person’s own session…`, and every older test, which now passes the person's own `req` |
+| `decideApproval` answers not found and changes nothing for a guardian who can't decide now, even on an expired request | `answers not found, and leaves the request as it was…` |
+| `useLinkCode` answers `badCode` for every rule a link breaks, and no link is made | `links > refuses a minor as guardian…`, `lets a manager raise…`, `treats an age it can’t tell as no…`, `closes the gaps…` |
+
+All of the new tests failed on the code before the change. Spot mutation check, in the working copy and restored after: six guards removed one at a time (the session check in one function, the no-actor refusal, the sign-in collection check, the fail-closed catch, the expiry pre-check, the single code answer); each was caught.
+
+Checked and left alone, with why: `canActAs`, `activeLink`, `pendingCount` and `viaGuardian` only read, from ids the caller gives; `endComeOfAge` and `pruneLinkCodes` are the site's daily jobs, with no person; the plugin adds no REST endpoints, and its collections refuse every API write (`access`).
+
+Gaps skipped: Hats as the real switcher (a header stands in for it), and GraphQL (same access functions as REST).
+
 ## 2026-11-10: 0.1.0
 
 | Promise | Test |
