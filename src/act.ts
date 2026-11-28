@@ -1,19 +1,24 @@
 import type { CollectionAfterChangeHook, CollectionBeforeChangeHook, CollectionBeforeDeleteHook, CollectionBeforeOperationHook, CollectionSlug, Payload } from 'payload'
 
 import type { ID, Req, User } from './types.js'
-import { configOf, GuardianError, idOf, loadUser, minorState, same } from './util.js'
+import { configOf, GuardianError, hostCall, idOf, loadUser, minorState, same, TransactionLost } from './util.js'
 
 /** Set by the plugin while applying an approved suggestion as the minor. */
 export const APPLYING = Symbol.for('guardians.applying')
 
+/**
+ * The caller's transaction, for a read made straight through the database adapter. A Payload operation that fails
+ * rolls back the transaction it joined, even if the error is then caught; an adapter read doesn't, and runs no hooks.
+ */
+const joined = (req?: Req) => (req?.transactionID ? { req: { transactionID: req.transactionID } as never } : {})
+
 /** An active link with `guardian` guarding `minor`, read inside the caller's transaction when there is one. */
 export async function activeLink(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
   const o = configOf(payload)
-  const { totalDocs } = await payload.count({
+  const { totalDocs } = await payload.db.count({
     collection: o.guardianships as CollectionSlug,
     where: { and: [{ guardian: { equals: guardian } }, { minor: { equals: minor } }, { status: { equals: 'active' } }] },
-    overrideAccess: true,
-    ...(req?.transactionID ? { req: req as never } : {}),
+    ...joined(req),
   })
   return totalDocs > 0
 }
@@ -40,13 +45,86 @@ export async function canActAs(payload: Payload, args: { actor: ID | null | unde
   }
 }
 
-/** Who is writing: the person a site's switcher says is acting, else the signed-in account. */
-async function writer(req: Req): Promise<ID | null> {
-  const o = configOf(req.payload!)
-  const acting = await o.actingFor?.(req)
-  if (acting) return idOf(acting.actor)
+/** A space, or an invisible, format or control character (U+200B, say), at either end of an id. */
+const UNSEEN_END = /^[\s\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]|[\s\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]$/u
+/** An id in a form that can name someone: text with nothing unseen at its ends, or a finite number other than 0. */
+const canName = (id: unknown) => (typeof id === 'string' && id !== '' && !UNSEEN_END.test(id)) || (typeof id === 'number' && Number.isFinite(id) && id !== 0)
+
+/** `actingFor` answered, but not with an actor who has an account here: who is acting is unknown. */
+export class UnknownActor extends Error {}
+
+/** Is there an account with exactly this id? A trashed one doesn't count. */
+async function isAccount(payload: Payload, id: ID, req: Req): Promise<boolean> {
+  const users = configOf(payload).users as CollectionSlug
+  const trash = payload.collections[users]?.config.trash
+  let account: { id: ID } | null
+  try {
+    account = await payload.db.findOne<{ id: ID }>({
+      collection: users,
+      where: { and: [{ id: { equals: id } }, ...(trash ? [{ deletedAt: { exists: false } }] : [])] },
+      ...joined(req),
+    })
+  } catch (error) {
+    // A value the adapter can't read as an id is nobody's. It's turned down before any query is sent.
+    if ((error as Error)?.name === 'CastError') return false
+    throw error
+  }
+  // The account found must have exactly this id, not one the database read it as.
+  return Boolean(account) && String(account!.id) === String(id)
+}
+
+/**
+ * The site's `actingFor` answer for `req`. Only null or undefined means nobody is acting for anyone (null here). Any
+ * other answer must name the actor, by id or as a record with an id, and the actor must be an account in the users
+ * collection, read inside the caller's transaction when there is one. Otherwise, or if that read fails, who is acting
+ * is unknown: this throws, as it does when `actingFor` throws. The read can't roll the transaction back. If
+ * `actingFor` lost the caller's transaction (a Payload read it made failed, caught or not), this throws
+ * `TransactionLost`, and so does every caller.
+ */
+export async function actingNow(payload: Payload, req: Req): Promise<{ actor: ID; target: ID } | null> {
+  const out = await hostCall(payload, [req], () => configOf(payload).actingFor(req))
+  if (!out.ok) throw out.error
+  const acting: unknown = out.value
+  if (acting === null || acting === undefined) return null
+  const { actor, target } = acting as { actor?: unknown; target: ID }
+  const id = idOf(actor)
+  if (!canName(id)) throw new UnknownActor('Guardians: actingFor named no actor.')
+  if (!(await isAccount(payload, id!, req))) throw new UnknownActor('Guardians: actingFor named an actor who isn’t an account here.')
+  return { actor: id!, target }
+}
+
+/**
+ * Who is writing: the person a site's switcher says is acting, else (only when it answers null or undefined) the
+ * signed-in account, else null (nobody signed in). If who is acting is unknown, this throws, so the caller refuses.
+ */
+async function writer(req: Req, payload: Payload = req.payload!): Promise<ID | null> {
+  const o = configOf(payload)
+  const acting = await actingNow(payload, req)
+  if (acting) return acting.actor
   const u = req.user as User | null | undefined
-  return u && u.collection === o.users ? u.id : null
+  return u && u.collection === o.users ? idOf(u.id) : null
+}
+
+/**
+ * A decision on someone's own account needs their own session: the person really acting on `req` must be `user`,
+ * with nobody else acting for them. Refused with `refusal` (each function's not-found answer, so nothing is learned)
+ * when someone else is acting for them, when `req` is missing or nobody is signed in on it, when it's another
+ * person's session, or when who is acting can't be told. Called before anything is read for or written.
+ */
+export async function ownSession(payload: Payload, req: Req | undefined, user: User | null | undefined, refusal: () => Error): Promise<void> {
+  let ok = false
+  try {
+    const o = configOf(payload)
+    const id = idOf(user?.id)
+    // The account given must be one of the site's users, as far as it says.
+    const fromUsers = user?.collection === undefined || user.collection === o.users
+    ok = Boolean(req && id !== null && fromUsers && same(await writer(req, payload), id))
+  } catch (error) {
+    if (error instanceof TransactionLost) throw error
+    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: couldn’t tell who is acting, so it said no' })
+    ok = false
+  }
+  if (!ok) throw refusal()
 }
 
 /**
@@ -61,7 +139,8 @@ async function refuseGuardianWrite(req: Req, owners: unknown[]) {
   let who: ID | null
   try {
     who = await writer(req)
-  } catch {
+  } catch (error) {
+    if (error instanceof TransactionLost) throw error
     throw new GuardianError('suggestionRequired', 'This change can’t be checked right now, so it wasn’t saved.', 403)
   }
   if (who === null) return
@@ -123,7 +202,8 @@ export const guardBulkUpdate: CollectionBeforeOperationHook = async ({ operation
     if (who === null) return args
     const { totalDocs } = await req.payload.count({ collection: o.guardianships as CollectionSlug, where: { and: [{ guardian: { equals: who } }, { status: { equals: 'active' } }] }, overrideAccess: true })
     guarding = totalDocs > 0
-  } catch {
+  } catch (error) {
+    if (error instanceof TransactionLost) throw error
     guarding = true // can't tell: refuse
   }
   if (guarding) throw new GuardianError('suggestionRequired', 'Guardians change records one at a time, so each change can be checked. Bulk updates aren’t allowed here.', 403)

@@ -79,7 +79,7 @@ guardiansPlugin({
     { collection: 'weights', ownerField: 'keeper', timeField: 'weighedAt' },
     { collection: 'care-logs', ownerField: 'keeper', timeField: 'at' },
   ],
-  actingFor: (req) => ({ actor, target }) | null,   // how the site knows a guardian is acting for this kid (Hats or its own switcher)
+  actingFor: (req) => ({ actor, target }) | null | undefined,   // how the site knows a guardian is acting for this kid (Hats or its own switcher); any other answer that doesn't name an actor with an account is refused
 })
 ```
 

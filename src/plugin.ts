@@ -46,7 +46,7 @@ export const guardiansPlugin =
     if (typeof o.isMinor !== 'function') throw new Error('Guardians: give `isMinor`, saying who is a minor now (for example from Age Gate’s minorUntil).')
     if (typeof o.manage !== 'function') throw new Error('Guardians: give `access.manage`, saying who may see every link and request.')
     // A switcher that acts as another account must say so, or a guardian acting as the kid would look like the kid.
-    if (typeof o.actingFor !== 'function') throw new Error('Guardians: give `actingFor`, saying who is acting for whom when your site lets one account act as another (return null when it doesn’t).')
+    if (typeof o.actingFor !== 'function') throw new Error('Guardians: give `actingFor`, saying who is acting for whom when your site lets one account act as another (return null or undefined, never false, when it doesn’t).')
     const collections = config.collections ?? []
     if (!collections.some((c) => c.slug === o.users && c.auth)) throw new Error(`Guardians: "${o.users}" isn't an auth collection in this config. Set \`users\`.`)
     for (const r of o.records) {

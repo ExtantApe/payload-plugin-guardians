@@ -2,6 +2,153 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: 0.2.0
+
+186 tests, run twice for the version bump. No code or tests changed, so no tests were added. The changelog and README were checked against `src/` for the extra access query: it runs for every signed-in account in the users collection that isn't a manager, kids included.
+
+Gaps skipped: no test counts that extra query; the tests cover who can and can't read a request. The other gaps are in the entries below and the changelog.
+
+## 2026-11-27: the withdrawal event goes out once, and audience access needs an active link
+
+186 tests, run twice (3 added, in `when onEvent throws, or a write fails partway`).
+
+| Promise | Test |
+| --- | --- |
+| A failed link-end write sends no `suggestion-withdrawn`, with the suggestion withdrawn and the link still active; the retry ends the link and sends exactly one | `announces withdrawn suggestions once, only after the link is marked ended…` |
+| `endLink` and `endComeOfAge` both reaching the link-end write for one link send one `suggestion-withdrawn` | `announces withdrawn suggestions once when endLink and endComeOfAge…` |
+| A request saved after the link ended and both clean-up passes ran still lists the ex-guardian, who reads nothing, even with an active link to another kid; the kid and a still-linked guardian read it | `never lets a request saved as the link ends give the ex-guardian access…` |
+
+On ec8f1ce all three fail: the event went out before the write (once for the failed call, again on retry, twice in the race), and the held request stayed readable by the ex-guardian.
+
+Gaps skipped: the active-link read inside access failing (it refuses audience access and logs; a stand-in failure would need to tell that read from the request read), and the process stopping between the link-end write and the event (the README states the event can be missed).
+
+## 2026-11-27: ending a link takes away access to the kid's requests first
+
+183 tests, run twice (2 added, in `when onEvent throws, or a write fails partway`).
+
+| Promise | Test |
+| --- | --- |
+| A requests write that fails once during `endComeOfAge` leaves no ex-guardian reading the kid's request: the next run ends the link, the guardian reads nothing, the kid still does | `never leaves an ex-guardian reading … as a link comes of age` |
+| The same for `endLink`: the failed call throws, calling it again ends the link, and the guardian reads nothing | `never leaves an ex-guardian reading … as the link is ended` |
+
+On 131c1af both fail: the link was already ended, so the next run ended nothing and a second `endLink` answered `notFound`, with the guardian still reading.
+
+Gaps skipped: the second, quiet clean-up failing after a request was made while the link was ending (a race on top of an outage; it's logged), and a notifier or `onEvent` that never returns (the README tells sites to give theirs a timeout).
+
+## 2026-11-27: a failed event is passed over, like a notice
+
+181 tests, run twice (6 added, in `when onEvent throws`, since renamed `when onEvent throws, or a write fails partway`; 1 changed).
+
+| Promise | Test |
+| --- | --- |
+| `useLinkCode` with `onEvent` throwing makes the link, in a host transaction (A and B saved) and outside one, and tells both sides and the minor's other guardian | `makes a link by code, and tells both sides…` |
+| `endLink` the same: the link ends, its suggestions are withdrawn, the other side is told, and the log has the event's type and error name only, with no ids or message | `ends a link, withdraws its suggestions…` |
+| `suggest`, `declineSuggestion`, `reopenSuggestion`, `withdrawSuggestion` and `requestApproval` keep their writes and send their notices (every guardian for a request), in a host transaction and outside one | `keeps suggestions and requests…` |
+| Deleting a guardian (in a host transaction) or a kid (outside one) goes through with both delete events throwing; links end with `account-deleted`, the suggestion is withdrawn, the other side is told | `deletes a kid’s or a guardian’s account…` |
+| `decideApproval` and `approveSuggestion` keep the decision and the applied change, and send their notices | `keeps an approval and a suggestion’s approval…` |
+| `endComeOfAge` ends every link when one link's event throws, and still records the next link's event; one link's failed write leaves only that link for the next run | `ends every link that came of age…` |
+| A delete that fails partway leaves the account, link, suggestion and audience as they were | `keeps the account and its links when the delete fails partway…` (changed: a failed requests write stands in for the throwing `onEvent`, which no longer fails a delete) |
+
+On 8d65002 the 6 new tests fail; the changed test passes there too. Mutation check in place: rethrowing in `endComeOfAge`'s per-link catch fails the come-of-age test.
+
+Kept blocking on purpose: an approval's `apply`, the change itself, so the request stays pending if it fails. A lost transaction still throws `TransactionLost`; the functions whose writes don't join a transaction give `onEvent` and the notifier a request without one, so it can't throw after their writes are saved.
+
+Gaps skipped: a notifier or `onEvent` writing a just-ended link with no session during a delete (MongoDB holds it until the transaction times out, about 87 seconds; Payload has no after-commit hook, so the README states it), a `TransactionLost` from `onEvent` inside an approval (the existing `throws when onEvent … catches its own failed read` covers it), and the SQL adapter.
+
+## 2026-11-27: a failed notice is passed over, and a lost transaction fails the call
+
+175 tests (9 added, in `when a notifier is down, or a site callback loses the transaction`; 1 changed).
+
+| Promise | Test |
+| --- | --- |
+| A notifier that throws, or rolls back the request it was given, leaves a link made or ended by `useLinkCode` and `endLink`, in a host transaction (A and B saved) and outside one; the code stays used | `keeps a link made or ended by code when the notifier …` (2) |
+| The same notifiers don't stop deleting an account with guardian links, on its own or in a host transaction; the links end with `account-deleted` | `deletes an account with guardian links when the notifier …` (2) |
+| A notifier that throws leaves an approval's decision standing, in a host transaction and in the plugin's own | `keeps an approval’s decision when the notifier throws…` |
+| A notifier that rolls back the decision's transaction and returns fails the call with `transactionLost`, nothing saved, in a host transaction and in the plugin's own | `fails an approval, with nothing saved…` |
+| `actingFor` catching its own failed read, on the request or a copy, throws for `viaGuardian`, a record write and `createLinkCode`, even past a site that catches refusals | `throws when actingFor catches its own failed read` |
+| `access.manage` doing the same, on its copy of the request, throws for staff `endLink`, `setKidLimit` and a collection read | `throws when access.manage catches its own failed read…` |
+| `onEvent` and an approval's `apply` doing the same throw, and the request stays pending | `throws when onEvent or an approval’s apply catches…` |
+| Deleting an account while the notifier rolls back what it was given goes through | `doesn’t report a decision as made…` (changed: it expected the delete to fail) |
+
+On 7018c78 the 9 new tests and the changed one fail. Mutation check in a scratch copy: dropping the adapter's sessions check fails the copied-request case.
+
+Gaps skipped: a write a site callback makes after losing the transaction (saved on its own before the plugin can look; the README says so), `isMinor` (given no request), a transaction the database server itself ends, and the SQL adapter (not installed here, so its sessions list wasn't checked).
+
+## 2026-11-27: no failure leaves a rolled-back transaction unseen
+
+166 tests (6 added, in `inside the caller’s transaction`). A stand-in host route begins a transaction, writes A, runs a step, writes B and commits. The saved result must never be B alone.
+
+| Promise | Test |
+| --- | --- |
+| A failing users read hook doesn't touch the transaction (A and B saved); a failing account read is passed on (neither saved) | `never leaves B saved without A…` |
+| A failed read in `actingFor` comes out of `viaGuardian` | `passes on a failure in actingFor…` |
+| `canActAs` answers no and keeps the transaction when the link can't be read | `keeps the transaction when canActAs…` |
+| A refusal the site catches, with the actor's read hook failing, keeps the transaction | `keeps the transaction through a refusal…` |
+| A failed notice inside a transaction fails the call and the decision stays pending; outside one it's passed over; an account delete fails and the account stays | `doesn’t report a decision as made…` |
+| A failing manage rule is passed on inside a transaction and is a refusal outside | `passes on a failing manage rule…` |
+| The account found must have exactly the id asked for (on a number-id site, `0x8` reads as 8) | `reads a real number id as before…` |
+
+On 6c48de3, 7 tests fail: the 6 new ones and the changed failing-lookup test. In a scratch copy, removing the exact-id comparison fails the number-id test. That closes the gap the section below lists for it. The lookup no longer uses a Payload operation. A value the adapter can't read as an id (-1 on MongoDB's ids) still counts as no account, covered by `gives an audit trail no guardian`.
+
+Gaps skipped: a transaction the database server itself ends, a host function that catches its own failed read (the README forbids it), a refusal from the record guard caught by a site (Payload rolls that back itself; the README says to end the request), and SQL.
+
+## 2026-11-27: a named actor must be a real account
+
+160 tests (34 added).
+
+| Promise | Test |
+| --- | --- |
+| 15 actors that are no account (the guardian's id padded or with invisible characters, a zero-width space, -1, the text null, an unused id, a deleted account) are refused by every function that acts for someone, by single record writes and by a bulk update, with nothing written; `viaGuardian` gives null | `when actingFor names …, who is acting is unknown` (2 each) |
+| The same when the actor's lookup throws | `refuses everything, and writes nothing, when the actor’s account can’t be looked up` |
+| An id with something unseen at an end is refused even if a lookup would find it; clean text and numbers pass the form check | `refuses an id with something unseen at an end…` (stand-in lookup) |
+| The lookup joins the caller's transaction | `looks the actor up inside the caller’s transaction` |
+| Real number ids work as before; an unused number is refused | `reads a real number id as before…` (a second site) |
+| Real text ids work as before | every older test, on MongoDB's text ids |
+
+On 1e00665, the 15 refusal tests, the failing lookup and the number-id test (at its unused number) fail. The stand-in test was added after that run. Mutation check in a scratch copy: leaving the transaction out of the lookup, and dropping the id's form check, are each caught.
+
+Gaps skipped: a users collection with custom text ids, and database id objects as the actor. The exact-id comparison after the lookup has no test of its own: it guards against a database reading one id as another.
+
+The section below describes the form check as first written; this one replaces its last line about real accounts.
+
+## 2026-11-27: only null or undefined means nobody is acting
+
+126 tests (74 added).
+
+| Promise | Test |
+| --- | --- |
+| Each of 23 answers that name no actor is refused by every function that acts for someone, with nothing written | `when actingFor answers …, who is acting is unknown > refuses every decision…` |
+| The same answers refuse a create, update, delete and bulk update on a kid's records, from the guardian's session and the kid's, with nothing written | `… > refuses every write to a kid’s records…` |
+| `viaGuardian` gives null for them | `… > gives an audit trail no guardian` |
+| null and undefined leave each person's own session working, others refused, the record guard on the signed-in account, and the site's jobs running | `when actingFor answers null/undefined, nobody is acting for anyone` (2 each) |
+| An actor given as a record with an id is read | `reads an actor given as a record with an id` |
+
+On f27b0d9, 17 of these fail: both refusal tests for `false`, `0`, `''` and `NaN`, and the record writes for nine answers with an unusable actor. The rest were already refused there and are kept as coverage.
+
+Every reader of `actingFor` (the functions' session check, the record guard, the bulk guard and `viaGuardian`) goes through `actingNow`. A throw is covered by `refuses when who is acting can’t be told` and `refuses when it can’t tell who is writing` for the record guard.
+
+Gaps skipped: whether a named actor is a real account (the plugin checks the form of the id only), and no new mutation check.
+
+## 2026-11-27: decisions need the person's own session
+
+52 tests. Promises and the tests that prove them, in `decisions on an account need that person’s own session`:
+
+| Promise | Test |
+| --- | --- |
+| Every function that acts for someone (11) refuses while someone else acts for that person, with its not-found answer, and writes nothing (plugin rows, the site's records, events and notices are compared before and after) | `refuses every decision while someone else acts…` |
+| The same with no `req`, nobody signed in, another person's session, or an account from another sign-in collection | `refuses when there is no session, or it is someone else’s` |
+| Fails closed when `actingFor` throws or names no actor | `refuses when who is acting can’t be told` |
+| The record guard refuses when `actingFor` names no actor | `refuses a write to a kid’s record when the switcher says someone is acting but not who` |
+| Each function still works from the person's own session; a guardian switched into the kid's account suggests in their own name | `still works from each person’s own session…`, and every older test, which now passes the person's own `req` |
+| `decideApproval` answers not found and changes nothing for a guardian who can't decide now, even on an expired request | `answers not found, and leaves the request as it was…` |
+| `useLinkCode` answers `badCode` for every rule a link breaks, and no link is made | `links > refuses a minor as guardian…`, `lets a manager raise…`, `treats an age it can’t tell as no…`, `closes the gaps…` |
+
+All of the new tests failed on the code before the change. Spot mutation check, in the working copy and restored after: six guards removed one at a time (the session check in one function, the no-actor refusal, the sign-in collection check, the fail-closed catch, the expiry pre-check, the single code answer); each was caught.
+
+Checked and left alone, with why: `canActAs`, `activeLink`, `pendingCount` and `viaGuardian` only read, from ids the caller gives; `endComeOfAge` and `pruneLinkCodes` are the site's daily jobs, with no person; the plugin adds no REST endpoints, and its collections refuse every API write (`access`).
+
+Gaps skipped: Hats as the real switcher (a header stands in for it), and GraphQL (same access functions as REST).
+
 ## 2026-11-10: 0.1.0
 
 | Promise | Test |

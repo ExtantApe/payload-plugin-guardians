@@ -3,27 +3,9 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { buildConfig, getPayload, handleEndpoints, type Payload, type PayloadRequest, type SanitizedConfig } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  approveSuggestion,
-  canActAs,
-  setKidLimit,
-  createLinkCode,
-  decideApproval,
-  declineSuggestion,
-  endComeOfAge,
-  endLink,
-  guardiansPlugin,
-  pendingCount,
-  reopenSuggestion,
-  requestApproval,
-  suggest,
-  useLinkCode,
-  viaGuardian,
-  withdrawSuggestion,
-  type GuardianEvent,
-  type User,
-} from '../src/index.js'
-import { guardBeforeChange } from '../src/act.js'
+import * as G from '../src/index.js'
+import { canActAs, endComeOfAge, guardiansPlugin, pendingCount, viaGuardian, type GuardianEvent, type User } from '../src/index.js'
+import { actingNow, guardBeforeChange } from '../src/act.js'
 import { lostRace } from '../src/util.js'
 
 // Made-up people on a throwaway in-memory database. A minor has `minorUntil` in the future.
@@ -40,6 +22,22 @@ let isMinorThrows = false
 let applyThrows = false
 let applyConflicts = false
 let eventThrows = false
+// onEvent throws for this many events of one type, then works again.
+let eventThrowsOn: { type: string; times: number } | null = null
+let actingForMode: 'normal' | 'throws' | 'noActor' | 'answer' = 'normal'
+let actingForAnswer: unknown
+// Site code that reads through Payload with the request it was given, and the read fails.
+let usersAfterReadFails: string | null = null
+let actingForReadFails = false
+let noticeReadFails = false
+let manageReadFails = false
+// Site code that catches its own failed read and carries on: Payload has rolled the transaction back by then.
+let actingForCatches: false | 'own' | 'copy' = false
+let manageCatches = false
+let eventCatches = false
+let applyCatches = false
+let noticeMode: 'ok' | 'throws' | 'catchRead' = 'ok'
+const failingRead = (req: unknown) => (req as PayloadRequest).payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', overrideAccess: true, req: req as PayloadRequest })
 
 const FUTURE = '2099-01'
 const PAST = '2000-01'
@@ -51,6 +49,23 @@ const link = async (guardian: User, minor: User) => {
 }
 const animal = async (keeper: User, name = 'Gecko') => (await payload.create({ collection: 'animals' as never, data: { keeper: keeper.id, name } as never, overrideAccess: true })) as Doc
 const reqAs = (user: User, actingFor?: User) => ({ user, headers: new Headers(actingFor ? { 'x-acting-for': String(actingFor.id) } : {}), payload }) as unknown as PayloadRequest
+// A decision on someone's own account needs their own session, so each helper takes `req`. In these tests a call
+// with no `req` is made from the person's own session, as a site's route would pass it; tests of other sessions,
+// and of a missing `req`, call the helpers on `G` directly.
+function own<A extends { req?: unknown }, R>(fn: (p: Payload, a: A) => Promise<R>, who: (a: Omit<A, 'req'>) => User) {
+  return (p: Payload, a: Omit<A, 'req'> & { req?: A['req'] }) => fn(p, { ...a, req: a.req ?? reqAs(who(a)) } as A)
+}
+const createLinkCode = own(G.createLinkCode, (a) => a.user)
+const useLinkCode = own(G.useLinkCode, (a) => a.user)
+const endLink = own(G.endLink, (a) => a.user)
+const setKidLimit = own(G.setKidLimit, (a) => a.user)
+const suggest = own(G.suggest, (a) => a.guardian)
+const approveSuggestion = own(G.approveSuggestion, (a) => a.minor)
+const declineSuggestion = own(G.declineSuggestion, (a) => a.minor)
+const reopenSuggestion = own(G.reopenSuggestion, (a) => a.minor)
+const withdrawSuggestion = own(G.withdrawSuggestion, (a) => a.guardian)
+const requestApproval = own(G.requestApproval, (a) => a.minor)
+const decideApproval = own(G.decideApproval, (a) => a.guardian)
 const refusedCode = async (p: Promise<unknown>) => {
   try {
     await p
@@ -69,7 +84,13 @@ beforeAll(async () => {
     db: mongooseAdapter({ url: mongo.getUri('guardians'), ensureIndexes: true }),
     admin: { user: 'users' },
     collections: [
-      { slug: 'users', auth: true, access: { read: () => true }, fields: [{ name: 'minorUntil', type: 'text' }, { name: 'role', type: 'text' }] },
+      {
+        slug: 'users',
+        auth: true,
+        access: { read: () => true },
+        hooks: { afterRead: [({ doc }) => { if (usersAfterReadFails && String(doc.id) === usersAfterReadFails) throw new Error('made-up read hook failure'); return doc }] },
+        fields: [{ name: 'minorUntil', type: 'text' }, { name: 'role', type: 'text' }],
+      },
       {
         slug: 'animals',
         access: {
@@ -109,6 +130,8 @@ beforeAll(async () => {
         },
         access: {
           manage: ({ req }) => {
+            if (manageReadFails) return failingRead(req).then(() => true)
+            if (manageCatches) return failingRead(req).then(() => false, () => false)
             const role = (req.user as { role?: string } | null)?.role
             if (role === 'throws') throw new Error('made-up failure')
             // A truthy answer that isn't exactly true (a where query) doesn't make someone a manager.
@@ -117,7 +140,13 @@ beforeAll(async () => {
           },
         },
         actingFor: (req) => {
+          // A switcher that fails, or one that says someone is acting without saying who.
+          if (actingForMode === 'throws') throw new Error('made-up failure')
+          if (actingForReadFails) return failingRead(req).then(() => null)
+          if (actingForCatches) return failingRead(actingForCatches === 'copy' ? { ...req } : req).then(() => null, () => null)
+          if (actingForMode === 'answer') return actingForAnswer as never
           const t = req.headers?.get?.('x-acting-for')
+          if (actingForMode === 'noActor' && t) return { actor: null as never, target: t }
           return t && req.user ? { actor: req.user.id, target: t } : null
         },
         records: [{ collection: 'animals', ownerField: 'keeper', timeField: 'fedAt' }, { collection: 'diary', ownerField: 'keeper' }],
@@ -129,16 +158,25 @@ beforeAll(async () => {
               if (applyThrows) throw new Error('made-up failure')
               // A write conflict on something unrelated to the request, as MongoDB reports it.
               if (applyConflicts) throw Object.assign(new Error('made-up write conflict'), { code: 112, codeName: 'WriteConflict', errorLabels: ['TransientTransactionError'] })
+              // It catches the failure and returns. (A write it made after this would be saved on its own.)
+              if (applyCatches) return void (await failingRead(req).catch(() => undefined))
               applySawUser = (req.user as { id?: unknown } | null)?.id ?? null
               await p.create({ collection: 'joined' as never, data: { who: String(minor.id), what: String(request.ref) } as never, overrideAccess: true, req })
             },
           },
         },
-        onEvent: (e) => {
+        onEvent: async (e) => {
           if (eventThrows) throw new Error('made-up audit failure')
+          if (eventThrowsOn && eventThrowsOn.type === e.type && eventThrowsOn.times-- > 0) throw new Error('made-up audit failure')
+          if (eventCatches && e.req) await failingRead(e.req).catch(() => undefined)
           events.push({ ...e, req: undefined })
         },
-        onNotice: ({ to, kind }) => void notices.push({ to: String(to), kind }),
+        onNotice: async ({ to, kind, req }) => {
+          if (noticeReadFails) await failingRead(req ?? { payload })
+          if (noticeMode === 'throws') throw new Error('made-up notifier outage')
+          if (noticeMode === 'catchRead') await failingRead(req ?? { payload }).catch(() => undefined)
+          notices.push({ to: String(to), kind })
+        },
       }),
     ],
   })
@@ -161,6 +199,17 @@ beforeEach(() => {
   applyThrows = false
   applyConflicts = false
   eventThrows = false
+  eventThrowsOn = null
+  actingForMode = 'normal'
+  usersAfterReadFails = null
+  actingForReadFails = false
+  noticeReadFails = false
+  manageReadFails = false
+  actingForCatches = false
+  manageCatches = false
+  eventCatches = false
+  applyCatches = false
+  noticeMode = 'ok'
 })
 
 describe('links', () => {
@@ -191,19 +240,31 @@ describe('links', () => {
     expect(await refusedCode(useLinkCode(payload, { user: await make(), code }))).toBe('badCode')
   })
 
-  it('refuses a minor as guardian, an adult as minor, a duplicate, a third guardian and a sixth kid', async () => {
+  it('refuses a minor as guardian, an adult as minor, a duplicate, a third guardian and a sixth kid, all with the bad-code answer', async () => {
+    // The person entering a code learns nothing about who made it: every refusal reads like a code that didn't work.
+    const activeLinks = async (minor: User) => (await payload.count({ collection: 'guardianships' as never, where: { and: [{ minor: { equals: minor.id } }, { status: { equals: 'active' } }] } as never, overrideAccess: true })).totalDocs
     const kid = await make(FUTURE)
-    expect(await refusedCode(link(await make(FUTURE), kid))).toBe('guardianIsMinor')
-    const { code } = await createLinkCode(payload, { user: await make() }) // an adult's code is for a minor to use
-    expect(await refusedCode(useLinkCode(payload, { user: await make(), code }))).toBe('notMinor')
+    const young = await make(FUTURE)
+    expect(await refusedCode(link(young, kid))).toBe('badCode') // a minor as guardian
+    expect((await canActAs(payload, { actor: young.id, target: kid.id })).allowed).toBe(false)
+    expect(await activeLinks(kid)).toBe(0)
+    const adult = await make()
+    const { code } = await createLinkCode(payload, { user: adult }) // an adult's code is for a minor to use
+    const otherAdult = await make()
+    expect(await refusedCode(useLinkCode(payload, { user: otherAdult, code }))).toBe('badCode') // an adult as the minor
+    expect(await payload.count({ collection: 'guardianships' as never, where: { guardian: { equals: adult.id } } as never, overrideAccess: true })).toMatchObject({ totalDocs: 0 })
     const a = await make()
     await link(a, kid)
-    expect(await refusedCode(link(a, kid))).toBe('alreadyLinked')
+    expect(await refusedCode(link(a, kid))).toBe('badCode') // a duplicate
+    expect(await activeLinks(kid)).toBe(1)
     await link(await make(), kid)
-    expect(await refusedCode(link(await make(), kid))).toBe('tooManyGuardians')
+    expect(await refusedCode(link(await make(), kid))).toBe('badCode') // a third guardian
+    expect(await activeLinks(kid)).toBe(2)
     const busy = await make()
     for (let i = 0; i < 5; i++) await link(busy, await make(FUTURE))
-    expect(await refusedCode(link(busy, await make(FUTURE)))).toBe('tooManyKids')
+    const sixth = await make(FUTURE)
+    expect(await refusedCode(link(busy, sixth))).toBe('badCode') // a sixth kid
+    expect(await activeLinks(sixth)).toBe(0)
   })
 
   it('lets a manager raise one guardian’s kid limit', async () => {
@@ -212,7 +273,9 @@ describe('links', () => {
     for (let i = 0; i < 4; i++) await link(busy, await make(FUTURE))
     await payload.update({ collection: 'guardianships' as never, id: first as string, data: { kidLimit: 6 } as never, overrideAccess: true })
     await link(busy, await make(FUTURE))
-    expect(await refusedCode(link(busy, await make(FUTURE)))).toBe('tooManyKids')
+    const seventh = await make(FUTURE)
+    expect(await refusedCode(link(busy, seventh))).toBe('badCode')
+    expect((await canActAs(payload, { actor: busy.id, target: seventh.id })).allowed).toBe(false)
   })
 
   it('lets only one person use a code, even at the same moment', async () => {
@@ -529,7 +592,8 @@ describe('what the security read found', () => {
     expect((await canActAs(payload, { actor: parent.id, target: kid.id })).allowed).toBe(false)
     const unsure = await make('THROW')
     const { code } = await createLinkCode(payload, { user: await make() })
-    expect(await refusedCode(useLinkCode(payload, { user: unsure, code }))).toBe('unknownAge')
+    expect(await refusedCode(useLinkCode(payload, { user: unsure, code }))).toBe('badCode')
+    expect(await payload.count({ collection: 'guardianships' as never, where: { minor: { equals: unsure.id } } as never, overrideAccess: true })).toMatchObject({ totalDocs: 0 })
   })
 
   it('tells the kid’s other guardians when a new link is made', async () => {
@@ -744,9 +808,12 @@ describe('the final security read', () => {
 
     // An isMinor answer that isn't a boolean counts as unknown: no link, and no guardian access.
     const { code } = await createLinkCode(payload, { user: await make() })
-    expect(await refusedCode(useLinkCode(payload, { user: await make('ODD'), code }))).toBe('unknownAge')
+    const odd = await make('ODD')
+    expect(await refusedCode(useLinkCode(payload, { user: odd, code }))).toBe('badCode')
     const { code: kidCode } = await createLinkCode(payload, { user: await make(FUTURE) })
-    expect(await refusedCode(useLinkCode(payload, { user: await make('NULL'), code: kidCode }))).toBe('unknownAge')
+    const nul = await make('NULL')
+    expect(await refusedCode(useLinkCode(payload, { user: nul, code: kidCode }))).toBe('badCode')
+    expect(await payload.count({ collection: 'guardianships' as never, where: { or: [{ minor: { equals: odd.id } }, { guardian: { equals: nul.id } }] } as never, overrideAccess: true })).toMatchObject({ totalDocs: 0 })
     await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: 'ODD' } as never, overrideAccess: true })
     expect((await canActAs(payload, { actor: parent.id, target: kid.id })).allowed).toBe(false)
     await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: FUTURE } as never, overrideAccess: true })
@@ -792,7 +859,7 @@ describe('the final security read', () => {
     const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'late' })
     // Inside the caller's transaction the request has expired; outside it, not yet.
     const transactionID = await payload.db.beginTransaction()
-    const req = { payload, transactionID } as unknown as PayloadRequest
+    const req = { payload, transactionID, user: parent } as unknown as PayloadRequest
     try {
       await payload.update({ collection: 'guardian-requests' as never, id: request as string, data: { expiresAt: new Date(Date.now() - 1000).toISOString() } as never, overrideAccess: true, req })
       expect(await refusedCode(decideApproval(payload, { guardian: parent, request, approve: true, req }))).toBe('expired')
@@ -809,7 +876,7 @@ describe('the final security read', () => {
     await link(p2, kid)
     const a = await animal(kid)
     await suggest(payload, { guardian: p1, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
-    expect(await refusedCode(link(await make(), kid))).toBe('tooManyGuardians')
+    expect(await refusedCode(link(await make(), kid))).toBe('badCode') // a third guardian
     notices.length = 0
     await payload.delete({ collection: 'users', id: p1.id, overrideAccess: true })
     const ended = (await payload.findByID({ collection: 'guardianships' as never, id: g1 as string, overrideAccess: true, depth: 0 })) as Doc
@@ -852,16 +919,19 @@ describe('the final security read', () => {
     expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'busy' } } as never, overrideAccess: true })).totalDocs).toBe(1)
   })
 
-  it('keeps the account and its links when the delete fails partway (onEvent throws)', async () => {
+  it('keeps the account and its links when the delete fails partway (a write to the requests fails)', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
     const g = await link(parent, kid)
     const a = await animal(kid)
     const sg = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
     const r = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'kept' })
-    eventThrows = true
-    await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
-    eventThrows = false
+    const spy = vi.spyOn(payload.db, 'updateMany').mockRejectedValueOnce(new Error('made-up outage'))
+    try {
+      await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
+    } finally {
+      spy.mockRestore()
+    }
     expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).not.toBeNull()
     expect(((await payload.findByID({ collection: 'guardianships' as never, id: g as string, overrideAccess: true })) as Doc).status).toBe('active')
     expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: sg.request as string, overrideAccess: true })) as Doc).status).toBe('pending')
@@ -870,3 +940,946 @@ describe('the final security read', () => {
   })
 })
 
+
+describe('decisions on an account need that person’s own session', () => {
+  // Every row of the plugin's collections and the site's, and every event and notice: a refusal changes none of them.
+  const WATCHED = ['guardianships', 'guardian-codes', 'guardian-requests', 'joined', 'animals', 'diary']
+  const snapshot = async () =>
+    JSON.stringify({
+      rows: await Promise.all(WATCHED.map(async (c) => (await payload.find({ collection: c as never, pagination: false, sort: 'id', overrideAccess: true, depth: 0 })).docs)),
+      events: events.length,
+      notices: notices.length,
+    })
+
+  /** A kid with two guardians, a pending and a declined suggestion, a pending request, a stranger's code and staff. */
+  const family = async () => {
+    const [parent, other, stranger, staff] = [await make(), await make(), await make(), await make(null, 'staff')]
+    const kid = await make(FUTURE)
+    await link(parent, kid)
+    const otherLink = await link(other, kid)
+    const a = await animal(kid)
+    const pending = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Suggested' } })).request
+    const declined = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Declined' } })).request
+    await declineSuggestion(payload, { minor: kid, request: declined })
+    const asked = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'family' })).request
+    const strangerCode = (await createLinkCode(payload, { user: stranger })).code
+    return { parent, other, stranger, staff, kid, otherLink, a, pending, declined, asked, strangerCode }
+  }
+  type Family = Awaited<ReturnType<typeof family>>
+
+  /** Each helper, called for `f`'s people with the given session (undefined: no session at all). */
+  const calls = (f: Family, req: (whose: User) => PayloadRequest | undefined) => {
+    const r = (u: User) => req(u) as never
+    return [
+      ['createLinkCode', 'notFound', () => G.createLinkCode(payload, { user: f.kid, req: r(f.kid) })],
+      ['useLinkCode', 'badCode', () => G.useLinkCode(payload, { user: f.kid, code: f.strangerCode, req: r(f.kid) })],
+      ['endLink', 'notFound', () => G.endLink(payload, { user: f.kid, guardianship: f.otherLink, req: r(f.kid) })],
+      ['approveSuggestion', 'notFound', () => G.approveSuggestion(payload, { minor: f.kid, request: f.pending, req: r(f.kid) })],
+      ['declineSuggestion', 'notFound', () => G.declineSuggestion(payload, { minor: f.kid, request: f.pending, req: r(f.kid) })],
+      ['reopenSuggestion', 'notFound', () => G.reopenSuggestion(payload, { minor: f.kid, request: f.declined, req: r(f.kid) })],
+      ['requestApproval', 'notFound', () => G.requestApproval(payload, { minor: f.kid, kind: 'join-project', ref: 'asked', req: r(f.kid) })],
+      ['suggest', 'notGuardian', () => G.suggest(payload, { guardian: f.parent, minor: f.kid.id, collection: 'animals', operation: 'update', id: f.a.id, data: { name: 'x' }, req: r(f.parent) })],
+      ['withdrawSuggestion', 'notFound', () => G.withdrawSuggestion(payload, { guardian: f.parent, request: f.pending, req: r(f.parent) })],
+      ['decideApproval', 'notFound', () => G.decideApproval(payload, { guardian: f.parent, request: f.asked, approve: true, req: r(f.parent) })],
+      ['endLink as staff', 'notFound', () => G.endLink(payload, { user: f.staff, guardianship: f.otherLink, asStaff: true, req: r(f.staff) })],
+      ['setKidLimit', 'notAllowed', () => G.setKidLimit(payload, { user: f.staff, guardian: f.parent.id, limit: 9, req: r(f.staff) })],
+    ] as const
+  }
+
+  /** Every call is refused with the helper's own not-found answer, and nothing at all is written. */
+  const expectAllRefused = async (f: Family, req: (whose: User) => PayloadRequest | undefined) => {
+    for (const [name, answer, call] of calls(f, req)) {
+      const before = await snapshot()
+      expect.soft(await refusedCode(call()), name).toBe(answer)
+      expect.soft(await snapshot(), `${name} wrote something`).toBe(before)
+    }
+  }
+
+  it('refuses every decision while someone else acts for that person, with the not-found answer and nothing written', async () => {
+    const f = await family()
+    // The kid's own decisions, from a session where a guardian acts for the kid; the others, from a session where
+    // someone else acts for that guardian or staff member.
+    await expectAllRefused(f, (whose) => reqAs(String(whose.id) === String(f.kid.id) ? f.parent : f.other, whose))
+    // So the stranger is no guardian, the other guardian's link stands, and no request was filed or decided.
+    expect((await canActAs(payload, { actor: f.stranger.id, target: f.kid.id })).allowed).toBe(false)
+    expect(((await payload.findByID({ collection: 'guardianships' as never, id: f.otherLink as string, overrideAccess: true })) as Doc).status).toBe('active')
+    expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: f.asked as string, overrideAccess: true })) as Doc).status).toBe('pending')
+  })
+
+  it('refuses when there is no session, or it is someone else’s', async () => {
+    const f = await family()
+    await expectAllRefused(f, () => undefined)
+    await expectAllRefused(f, () => ({ payload, headers: new Headers() }) as unknown as PayloadRequest) // nobody signed in
+    await expectAllRefused(f, () => reqAs(f.stranger))
+    // An account from another sign-in collection with the same id is someone else.
+    await expectAllRefused(f, (whose) => ({ user: { ...whose, collection: 'devices' }, headers: new Headers(), payload }) as unknown as PayloadRequest)
+  })
+
+  it('refuses when who is acting can’t be told', async () => {
+    const f = await family()
+    actingForMode = 'throws'
+    await expectAllRefused(f, (whose) => reqAs(whose))
+    actingForMode = 'noActor'
+    await expectAllRefused(f, (whose) => reqAs(whose, whose))
+  })
+
+  it('refuses a write to a kid’s record when the switcher says someone is acting but not who', async () => {
+    const parent = await make()
+    const kid = await make(FUTURE)
+    await link(parent, kid)
+    const a = await animal(kid)
+    actingForMode = 'noActor'
+    expect(await refusedCode(payload.update({ collection: 'animals' as never, id: a.id, data: { name: 'x' } as never, overrideAccess: true, req: reqAs(parent, kid) }))).toBe('suggestionRequired')
+    expect(await refusedCode(payload.update({ collection: 'diary' as never, where: { keeper: { equals: kid.id } } as never, data: { text: 'x' } as never, overrideAccess: true, req: reqAs(parent, kid) }))).toBe('suggestionRequired')
+    actingForMode = 'normal'
+    expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Gecko')
+  })
+
+  it('still works from each person’s own session, and a guardian acting for the kid still suggests as themselves', async () => {
+    const f = await family()
+    const own = (u: User) => reqAs(u)
+    // The guardian is in the kid's account through the switcher, and suggests in their own name.
+    const s = await G.suggest(payload, { guardian: f.parent, minor: f.kid.id, collection: 'animals', operation: 'update', id: f.a.id, data: { name: 'From the switcher' }, req: reqAs(f.parent, f.kid) })
+    await G.approveSuggestion(payload, { minor: f.kid, request: s.request, req: own(f.kid) })
+    expect(((await payload.findByID({ collection: 'animals' as never, id: f.a.id, overrideAccess: true })) as Doc).name).toBe('From the switcher')
+    await G.reopenSuggestion(payload, { minor: f.kid, request: f.declined, req: own(f.kid) })
+    await G.declineSuggestion(payload, { minor: f.kid, request: f.declined, req: own(f.kid) })
+    await G.withdrawSuggestion(payload, { guardian: f.parent, request: f.pending, req: own(f.parent) })
+    await G.decideApproval(payload, { guardian: f.parent, request: f.asked, approve: false, req: own(f.parent) })
+    expect((await G.createLinkCode(payload, { user: f.kid, req: own(f.kid) })).role).toBe('minor')
+    await G.setKidLimit(payload, { user: f.staff, guardian: f.parent.id, limit: 6, req: own(f.staff) })
+    await G.endLink(payload, { user: f.kid, guardianship: f.otherLink, req: own(f.kid) })
+    expect(((await payload.findByID({ collection: 'guardianships' as never, id: f.otherLink as string, overrideAccess: true })) as Doc).endReason).toBe('removed-by-minor')
+  })
+
+  it('answers not found, and leaves the request as it was, when a guardian decides an expired request after the kid came of age', async () => {
+    const parent = await make()
+    const kid = await make(FUTURE)
+    await link(parent, kid)
+    const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'aged' })
+    await payload.update({ collection: 'guardian-requests' as never, id: request as string, data: { expiresAt: new Date(Date.now() - 1000).toISOString() } as never, overrideAccess: true })
+    await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+    expect(await refusedCode(decideApproval(payload, { guardian: parent, request, approve: true }))).toBe('notFound')
+    expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: request as string, overrideAccess: true })) as Doc).status).toBe('pending')
+  })
+
+  const kidRecords = async (kid: User) => {
+    const a = await animal(kid)
+    await payload.create({ collection: 'diary' as never, data: { keeper: kid.id, text: 'Before' } as never, overrideAccess: true })
+    return a
+  }
+
+  /**
+   * Single writes and a bulk update on a kid's records, from the guardian's own session and the kid's (with who is
+   * acting unknown, the kid's could be anyone's): all refused, and nothing written.
+   */
+  const expectWritesRefused = async (a: Doc, parent: User, kid: User) => {
+    for (const [session, user] of [['guardian', parent], ['kid', kid]] as const) {
+      const req = () => reqAs(user)
+      const writes: [string, () => Promise<unknown>][] = [
+        ['create', () => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'x' } as never, overrideAccess: true, req: req() })],
+        ['update', () => payload.update({ collection: 'animals' as never, id: a.id, data: { name: 'x' } as never, overrideAccess: true, req: req() })],
+        ['delete', () => payload.delete({ collection: 'animals' as never, id: a.id, overrideAccess: true, req: req() })],
+        ['bulk update', () => payload.update({ collection: 'diary' as never, where: { keeper: { equals: kid.id } } as never, data: { text: 'x' } as never, overrideAccess: true, req: req() })],
+      ]
+      for (const [name, write] of writes) {
+        const before = await snapshot()
+        expect.soft(await refusedCode(write()), `${session} ${name}`).toBe('suggestionRequired')
+        expect.soft(await snapshot(), `${session} ${name} wrote something`).toBe(before)
+      }
+    }
+  }
+
+  // Answers that are neither null nor undefined and name no actor.
+  const UNKNOWN: [string, unknown][] = [
+    ['false', false],
+    ['0', 0],
+    ['an empty string', ''],
+    ['NaN', Number.NaN],
+    ['an empty object', {}],
+    ['true', true],
+    ['a number', 1],
+    ['a string', 'someone'],
+    ['an empty array', []],
+    ['only a target', { target: 'someone' }],
+    ['a null actor', { actor: null }],
+    ['an undefined actor', { actor: undefined }],
+    ['a false actor', { actor: false }],
+    ['a true actor', { actor: true }],
+    ['a 0 actor', { actor: 0 }],
+    ['a NaN actor', { actor: Number.NaN }],
+    ['an endless-number actor', { actor: Number.POSITIVE_INFINITY }],
+    ['an empty-string actor', { actor: '' }],
+    ['a blank actor', { actor: '  ' }],
+    ['an empty-object actor', { actor: {} }],
+    ['an actor with an empty id', { actor: { id: '' } }],
+    ['an actor with a false id', { actor: { id: false } }],
+    ['an actor with an object for an id', { actor: { id: {} } }],
+  ]
+
+  describe.each(UNKNOWN)('when actingFor answers %s, who is acting is unknown', (_, answer) => {
+    const unknown = () => {
+      actingForMode = 'answer'
+      actingForAnswer = answer
+    }
+
+    it('refuses every decision and writes nothing', async () => {
+      const f = await family()
+      unknown()
+      await expectAllRefused(f, (whose) => reqAs(whose))
+    })
+
+    it('refuses every write to a kid’s records, and a guardian’s bulk update, and writes nothing', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const records = await kidRecords(kid)
+      unknown()
+      await expectWritesRefused(records, parent, kid)
+    })
+
+    it('gives an audit trail no guardian', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      unknown()
+      expect(await viaGuardian(reqAs(parent, kid))).toBeNull()
+    })
+  })
+
+  describe.each([
+    ['null', null],
+    ['undefined', undefined],
+  ])('when actingFor answers %s, nobody is acting for anyone', (_, answer) => {
+    const nobody = () => {
+      actingForMode = 'answer'
+      actingForAnswer = answer
+    }
+
+    it('lets each person decide from their own session, and refuses someone else’s', async () => {
+      const f = await family()
+      nobody()
+      await expectAllRefused(f, () => reqAs(f.stranger))
+      await G.approveSuggestion(payload, { minor: f.kid, request: f.pending, req: reqAs(f.kid) })
+      await G.decideApproval(payload, { guardian: f.parent, request: f.asked, approve: false, req: reqAs(f.parent) })
+      expect((await G.createLinkCode(payload, { user: f.kid, req: reqAs(f.kid) })).role).toBe('minor')
+      expect(await viaGuardian(reqAs(f.parent))).toBeNull()
+    })
+
+    it('checks record writes by the signed-in account, and leaves the site’s own jobs alone', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const a = await animal(kid)
+      nobody()
+      const update = (name: string, req?: PayloadRequest) => payload.update({ collection: 'animals' as never, id: a.id, data: { name } as never, overrideAccess: true, ...(req ? { req } : {}) })
+      expect(await refusedCode(update('Guardian', reqAs(parent)))).toBe('suggestionRequired')
+      expect(await refusedCode(update('Kid', reqAs(kid)))).toBe('ok')
+      expect(await refusedCode(update('Job'))).toBe('ok')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Job')
+    })
+  })
+
+  type Ids = { parent: string; gone: string }
+  // Ids that look filled in but are no account here. Each is given the guardian's real id and a deleted account's.
+  const NOT_ACCOUNTS: [string, (ids: Ids) => unknown][] = [
+    ['the guardian’s id after a space', ({ parent }) => ` ${parent}`],
+    ['the guardian’s id before a new line', ({ parent }) => `${parent}\n`],
+    ['the guardian’s id before a zero-width space', ({ parent }) => `${parent}\u200B`],
+    ['the guardian’s id after a zero-width space', ({ parent }) => `\u200B${parent}`],
+    ['the guardian’s id after a byte order mark', ({ parent }) => `\uFEFF${parent}`],
+    ['the guardian’s id before a word joiner', ({ parent }) => `${parent}\u2060`],
+    ['the guardian’s id before a null character', ({ parent }) => `${parent}\u0000`],
+    ['the guardian’s id before an invisible filler letter', ({ parent }) => `${parent}\u3164`],
+    ['the guardian’s id as a record, padded', ({ parent }) => ({ id: `${parent} ` })],
+    ['only a zero-width space', () => '\u200B'],
+    ['-1', () => -1],
+    ['the text null', () => 'null'],
+    ['an id no account has', () => '0123456789abcdef01234567'],
+    ['a deleted account’s id', ({ gone }) => gone],
+    ['a deleted account as a record', ({ gone }) => ({ id: gone })],
+  ]
+
+  describe.each(NOT_ACCOUNTS)('when actingFor names %s, who is acting is unknown', (_, name) => {
+    const setUp = async () => {
+      const f = await family()
+      await payload.create({ collection: 'diary' as never, data: { keeper: f.kid.id, text: 'Before' } as never, overrideAccess: true })
+      const gone = await make()
+      await payload.delete({ collection: 'users', id: gone.id, overrideAccess: true })
+      actingForMode = 'answer'
+      actingForAnswer = { actor: name({ parent: String(f.parent.id), gone: String(gone.id) }), target: String(f.kid.id) }
+      return f
+    }
+
+    it('refuses every decision, every record write and a bulk update, and writes nothing', async () => {
+      const f = await setUp()
+      await expectAllRefused(f, (whose) => reqAs(whose))
+      await expectWritesRefused(f.a, f.parent, f.kid)
+    })
+
+    it('gives an audit trail no guardian', async () => {
+      const f = await setUp()
+      expect(await viaGuardian(reqAs(f.parent, f.kid))).toBeNull()
+    })
+  })
+
+  it('refuses everything, and writes nothing, when the actor’s account can’t be looked up', async () => {
+    const f = await family()
+    await payload.create({ collection: 'diary' as never, data: { keeper: f.kid.id, text: 'Before' } as never, overrideAccess: true })
+    // A real account that nothing else here reads, so only the lookup of the actor fails.
+    const staffer = await make(null, 'staff')
+    actingForMode = 'answer'
+    actingForAnswer = { actor: String(staffer.id), target: String(f.kid.id) }
+    const real = payload.db.findOne.bind(payload.db)
+    let failed = 0
+    const spy = vi.spyOn(payload.db, 'findOne').mockImplementation((async (args: Parameters<Payload['db']['findOne']>[0]) => {
+      if (args.collection === 'users' && JSON.stringify(args.where).includes(String(staffer.id))) {
+        failed++
+        throw new Error('made-up outage')
+      }
+      return real(args)
+    }) as never)
+    try {
+      await expectAllRefused(f, (whose) => reqAs(whose))
+      await expectWritesRefused(f.a, f.parent, f.kid)
+      await expect(viaGuardian(reqAs(f.parent, f.kid))).rejects.toThrow('made-up outage')
+      expect(failed).toBeGreaterThan(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('refuses an id with something unseen at an end even if an account had exactly that id', async () => {
+    // A stand-in lookup that finds any id, as a users collection with text ids could.
+    const spy = vi.spyOn(payload.db, 'findOne').mockImplementation((async ({ where }: { where: { and: [{ id: { equals: unknown } }] } }) => ({ id: where.and[0].id.equals })) as never)
+    try {
+      for (const id of [' a', 'a ', '\ta', 'a\r', '\u00A0a', 'a\u200B', '\u200Ea', 'a\u00AD', 'a\u2800', 'a\uE000', '\u200B']) {
+        actingForMode = 'answer'
+        actingForAnswer = { actor: id, target: 'b' }
+        await expect(actingNow(payload, { payload }), JSON.stringify(id)).rejects.toThrow(/named no actor/)
+      }
+      for (const id of ['a', 'a b', 'user-1', 'null', -1, 7]) {
+        actingForAnswer = { actor: id, target: 'b' }
+        expect(await actingNow(payload, { payload }), JSON.stringify(id)).toEqual({ actor: id, target: 'b' })
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('looks the actor up inside the caller’s transaction', async () => {
+    const transactionID = (await payload.db.beginTransaction!())!
+    try {
+      const keeper = (await payload.create({ collection: 'users', data: { email: `p${++n}@example.com`, password: 'a made-up password' } as never, overrideAccess: true, req: { transactionID } as never })) as Doc
+      actingForMode = 'answer'
+      actingForAnswer = { actor: String(keeper.id), target: String(keeper.id) }
+      // The account exists only inside this transaction so far.
+      const req = { ...reqAs({ ...keeper, collection: 'users' } as unknown as User), transactionID, context: {} } as unknown as PayloadRequest
+      expect(await refusedCode(payload.create({ collection: 'animals' as never, data: { keeper: keeper.id, name: 'Own' } as never, overrideAccess: true, req }))).toBe('ok')
+    } finally {
+      await payload.db.rollbackTransaction(transactionID)
+    }
+  })
+
+  it('reads a real number id as before, on a site whose users have number ids', async () => {
+    let answer: unknown = null
+    const numbered = await getPayload({
+      key: 'numbered',
+      config: await buildConfig({
+        secret: 'test-secret-not-for-production',
+        telemetry: false,
+        typescript: { autoGenerate: false },
+        db: mongooseAdapter({ url: mongo.getUri('guardians-numbered'), ensureIndexes: true }),
+        admin: { user: 'users' },
+        collections: [
+          { slug: 'users', auth: true, trash: true, fields: [{ name: 'id', type: 'number', required: true }] },
+          { slug: 'notes', fields: [{ name: 'keeper', type: 'relationship', relationTo: 'users' }] },
+        ],
+        plugins: [guardiansPlugin({ isMinor: (u) => Number(u.id) === 7, access: { manage: () => false }, actingFor: () => answer as never, records: [{ collection: 'notes', ownerField: 'keeper' }] })],
+      }),
+    })
+    try {
+      const models = (numbered.db as unknown as { collections: Record<string, { createCollection: () => Promise<unknown>; ensureIndexes: () => Promise<unknown> }> }).collections
+      for (const m of Object.values(models)) await m.createCollection().catch(() => undefined)
+      for (const m of Object.values(models)) await m.ensureIndexes()
+      const person = async (id: number) => ({ ...((await numbered.create({ collection: 'users', data: { id, email: `n${id}@example.com`, password: 'a made-up password' } as never, overrideAccess: true })) as Doc), collection: 'users' }) as unknown as User
+      const [kid, parent] = [await person(7), await person(8)]
+      const session = (user: User) => ({ user, headers: new Headers(), payload: numbered }) as unknown as PayloadRequest
+      const { code } = await G.createLinkCode(numbered, { user: kid, req: session(kid) })
+      await G.useLinkCode(numbered, { user: parent, code, req: session(parent) })
+      const write = (req: PayloadRequest) => refusedCode(numbered.create({ collection: 'notes' as never, data: { keeper: 7 } as never, overrideAccess: true, req }))
+      // The guardian, switched into the kid's account and named by number, is still the guardian.
+      answer = { actor: 8, target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect(await viaGuardian(session(kid))).toEqual({ kind: 'guardian', id: '8' })
+      expect(await refusedCode(G.createLinkCode(numbered, { user: parent, req: session(kid) }))).toBe('ok')
+      // The kid, named by number, still writes and decides as themselves.
+      answer = { actor: 7, target: 7 }
+      expect(await write(session(kid))).toBe('ok')
+      expect(await refusedCode(G.createLinkCode(numbered, { user: kid, req: session(kid) }))).toBe('ok')
+      // A number no account has is unknown.
+      answer = { actor: 99, target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      // The database reads '0x8' as 8, but it isn't the guardian's id: no link would be found under it.
+      answer = { actor: '0x8', target: 7 }
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect(await refusedCode(G.createLinkCode(numbered, { user: { ...parent, id: '0x8' } as never, req: session(kid) }))).toBe('notFound')
+      // A trashed account is no account.
+      await person(9)
+      answer = { actor: 9, target: 7 }
+      await numbered.update({ collection: 'users', id: 9, data: { deletedAt: new Date().toISOString() } as never, overrideAccess: true })
+      expect(await write(session(kid))).toBe('suggestionRequired')
+      expect((await numbered.count({ collection: 'notes' as never, overrideAccess: true })).totalDocs).toBe(1)
+    } finally {
+      await numbered.destroy()
+    }
+  }, 120_000)
+
+  /**
+   * A site route in its own transaction: it writes A, takes `step`, writes B and commits. If anything throws, it rolls
+   * back. Gives what ended up saved, and what threw.
+   */
+  const hostRoute = async (user: User, actingAs: User | undefined, step: (req: PayloadRequest) => Promise<unknown>, tolerate: string[] = []) => {
+    const what = `route-${++n}`
+    const transactionID = (await payload.db.beginTransaction!())!
+    const req = { ...reqAs(user, actingAs), transactionID, context: {} } as unknown as PayloadRequest
+    const write = (who: string) => payload.create({ collection: 'joined' as never, data: { who, what } as never, overrideAccess: true, req })
+    let threw: string | null = null
+    try {
+      await write('A')
+      // A site that catches the refusals it expects and carries on: anything else ends the route.
+      try {
+        await step(req)
+      } catch (e) {
+        if (!tolerate.includes(await refusedCode(Promise.reject(e)))) throw e
+      }
+      await write('B')
+      await payload.db.commitTransaction(transactionID)
+    } catch (e) {
+      threw = (e as Error).message
+      await payload.db.rollbackTransaction(transactionID)
+    }
+    const { docs } = await payload.find({ collection: 'joined' as never, where: { what: { equals: what } } as never, overrideAccess: true, pagination: false })
+    return { saved: (docs as Doc[]).map((d) => d.who as string).sort(), threw }
+  }
+
+  describe('inside the caller’s transaction', () => {
+    const linked = async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      return { parent, kid }
+    }
+
+    it('never leaves B saved without A when the users read fails under viaGuardian', async () => {
+      const { parent, kid } = await linked()
+      // The site's own read hook on users fails: the account read runs no hooks, so nothing is rolled back.
+      usersAfterReadFails = String(parent.id)
+      expect(await hostRoute(parent, kid, viaGuardian)).toEqual({ saved: ['A', 'B'], threw: null })
+      usersAfterReadFails = null
+      // The database read itself fails: viaGuardian passes the error on.
+      const spy = vi.spyOn(payload.db, 'findOne').mockRejectedValueOnce(new Error('made-up outage'))
+      try {
+        expect(await hostRoute(parent, kid, viaGuardian)).toEqual({ saved: [], threw: 'made-up outage' })
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('passes on a failure in actingFor from viaGuardian, so a read it made can’t roll the transaction back unseen', async () => {
+      const { parent, kid } = await linked()
+      actingForReadFails = true
+      const out = await hostRoute(parent, kid, viaGuardian)
+      expect(out.saved).toEqual([])
+      expect(out.threw).not.toBeNull()
+    })
+
+    it('keeps the transaction when canActAs can’t read the link, even though it answers no', async () => {
+      const { parent, kid } = await linked()
+      const spy = vi.spyOn(payload.db, 'count').mockRejectedValueOnce(new Error('made-up outage'))
+      let answer: unknown
+      try {
+        expect(await hostRoute(parent, undefined, async (req) => (answer = await canActAs(payload, { actor: parent.id, target: kid.id, req })))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect(answer).toEqual({ allowed: false })
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it('keeps the transaction through a refusal the site catches, with the actor’s read hook failing', async () => {
+      const { parent, kid } = await linked()
+      usersAfterReadFails = String(parent.id)
+      let code: unknown
+      // A guardian switched into the kid's account can't decide for them. The site catches that and goes on.
+      expect(await hostRoute(parent, kid, async (req) => (code = await refusedCode(G.createLinkCode(payload, { user: kid, req }))))).toEqual({ saved: ['A', 'B'], threw: null })
+      expect(code).toBe('notFound')
+    })
+
+    it('doesn’t report a decision as made when a failed notice rolled its transaction back', async () => {
+      const { parent, kid } = await linked()
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Approved' } })
+      const status = async () => ((await payload.findByID({ collection: 'guardian-requests' as never, id: request as string, overrideAccess: true })) as Doc).status
+      noticeReadFails = true
+      await expect(approveSuggestion(payload, { minor: kid, request })).rejects.toThrow()
+      expect(await status()).toBe('pending')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Gecko')
+      // With no transaction to lose, a notice that fails is still passed over.
+      await declineSuggestion(payload, { minor: kid, request })
+      expect(await status()).toBe('declined')
+      // Deleting an account tells the other side outside the delete's transaction, so the delete goes through.
+      await payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })
+      noticeReadFails = false
+      expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).toBeNull()
+    })
+
+    it('passes on a failing manage rule instead of just saying no', async () => {
+      const { parent, kid } = await linked()
+      const staff = await make(null, 'staff')
+      manageReadFails = true
+      for (const step of [
+        (req: PayloadRequest) => G.setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9, req }).catch((e) => { if ((e as { code?: string }).code !== 'notAllowed') throw e }),
+        (req: PayloadRequest) => payload.find({ collection: 'guardianships' as never, where: { minor: { equals: kid.id } } as never, overrideAccess: false, user: staff, req, disableErrors: true }),
+      ]) {
+        const out = await hostRoute(staff, undefined, step)
+        expect(out.saved).toEqual([])
+        expect(out.threw).not.toBeNull()
+      }
+      // Outside a transaction it still just says no.
+      expect(await refusedCode(setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9 }))).toBe('notAllowed')
+    })
+  })
+
+  describe('when a notifier is down, or a site callback loses the transaction', () => {
+    const linked = async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const guardianship = await link(parent, kid)
+      return { parent, kid, guardianship }
+    }
+    const linkOf = async (id: unknown) => (await payload.findByID({ collection: 'guardianships' as never, id: id as string, overrideAccess: true })) as Doc
+    const requestOf = async (id: unknown) => (await payload.findByID({ collection: 'guardian-requests' as never, id: id as string, overrideAccess: true })) as Doc
+    const lost = { saved: [], threw: 'This couldn’t be saved safely, so it wasn’t. Please try again.' }
+
+    for (const mode of ['throws', 'catchRead'] as const) {
+      it(`keeps a link made or ended by code when the notifier ${mode === 'throws' ? 'throws' : 'rolls back what it was given'}, in a transaction or not`, async () => {
+        const parent = await make()
+        const kid = await make(FUTURE)
+        const { code } = await createLinkCode(payload, { user: kid })
+        noticeMode = mode
+        let made: { guardianship: unknown } | undefined
+        expect(await hostRoute(parent, undefined, async (req) => (made = await G.useLinkCode(payload, { user: parent, code, req })))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect((await linkOf(made!.guardianship)).status).toBe('active')
+        // The code is used up.
+        expect(await refusedCode(useLinkCode(payload, { user: parent, code }))).toBe('badCode')
+        expect(await hostRoute(kid, undefined, (req) => G.endLink(payload, { user: kid, guardianship: made!.guardianship as string, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect((await linkOf(made!.guardianship)).status).toBe('ended')
+        // Outside a transaction too.
+        const again = await link(parent, kid)
+        expect((await linkOf(again)).status).toBe('active')
+        await endLink(payload, { user: parent, guardianship: again })
+        expect((await linkOf(again)).status).toBe('ended')
+      })
+
+      it(`deletes an account with guardian links when the notifier ${mode === 'throws' ? 'throws' : 'rolls back what it was given'}, in a transaction or not`, async () => {
+        const staff = await make(null, 'staff')
+        const one = await linked()
+        const two = await linked()
+        noticeMode = mode
+        await payload.delete({ collection: 'users', id: one.kid.id, overrideAccess: true })
+        expect(await payload.findByID({ collection: 'users', id: one.kid.id, overrideAccess: true, disableErrors: true })).toBeNull()
+        expect(await linkOf(one.guardianship)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+        expect(await hostRoute(staff, undefined, (req) => payload.delete({ collection: 'users', id: two.kid.id, overrideAccess: true, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+        expect(await payload.findByID({ collection: 'users', id: two.kid.id, overrideAccess: true, disableErrors: true })).toBeNull()
+        expect(await linkOf(two.guardianship)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      })
+    }
+
+    it('keeps an approval’s decision when the notifier throws, in a transaction or not', async () => {
+      const { parent, kid } = await linked()
+      noticeMode = 'throws'
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-notice-1' })).request
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual({ saved: ['A', 'B'], threw: null })
+      expect((await requestOf(one)).status).toBe('approved')
+      const two = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-notice-2' })).request
+      await decideApproval(payload, { guardian: parent, request: two, approve: true })
+      expect((await requestOf(two)).status).toBe('approved')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { in: ['p-notice-1', 'p-notice-2'] } } as never, overrideAccess: true })).totalDocs).toBe(2)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Noticed' } })
+      await approveSuggestion(payload, { minor: kid, request })
+      expect((await requestOf(request)).status).toBe('approved')
+    })
+
+    it('fails an approval, with nothing saved, when the notifier rolls back its transaction and returns', async () => {
+      const { parent, kid } = await linked()
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-lost-1' })).request
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Lost' } })
+      noticeMode = 'catchRead'
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect((await requestOf(one)).status).toBe('pending')
+      // In the plugin's own transaction.
+      expect(await refusedCode(decideApproval(payload, { guardian: parent, request: one, approve: true }))).toBe('transactionLost')
+      expect(await refusedCode(approveSuggestion(payload, { minor: kid, request }))).toBe('transactionLost')
+      expect((await requestOf(one)).status).toBe('pending')
+      expect((await requestOf(request)).status).toBe('pending')
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Gecko')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'p-lost-1' } } as never, overrideAccess: true })).totalDocs).toBe(0)
+    })
+
+    it('throws when actingFor catches its own failed read', async () => {
+      const { parent, kid } = await linked()
+      actingForCatches = 'own'
+      expect(await hostRoute(parent, kid, viaGuardian)).toEqual(lost)
+      expect(await hostRoute(kid, undefined, (req) => payload.create({ collection: 'animals' as never, data: { keeper: kid.id, name: 'Own' } as never, overrideAccess: true, req }))).toEqual(lost)
+      // A site that catches the refusal it expects still stops here.
+      expect(await hostRoute(kid, undefined, (req) => G.createLinkCode(payload, { user: kid, req }), ['notFound'])).toEqual(lost)
+      // Its read made on a copy of the request it was given: the transaction is gone though the request keeps its id.
+      actingForCatches = 'copy'
+      expect(await hostRoute(kid, undefined, (req) => G.createLinkCode(payload, { user: kid, req }), ['notFound'])).toEqual(lost)
+    })
+
+    it('throws when access.manage catches its own failed read, including on the copy of the request it gets', async () => {
+      const { parent, kid, guardianship } = await linked()
+      const staff = await make(null, 'staff')
+      manageCatches = true
+      expect(await hostRoute(staff, undefined, (req) => G.endLink(payload, { user: staff, guardianship, asStaff: true, req }), ['notFound'])).toEqual(lost)
+      expect(await hostRoute(staff, undefined, (req) => G.setKidLimit(payload, { user: staff, guardian: parent.id, limit: 9, req }), ['notAllowed'])).toEqual(lost)
+      expect(await hostRoute(staff, undefined, (req) => payload.find({ collection: 'guardianships' as never, where: { minor: { equals: kid.id } } as never, overrideAccess: false, user: staff, req }))).toEqual(lost)
+      expect((await linkOf(guardianship)).status).toBe('active')
+    })
+
+    it('throws when onEvent or an approval’s apply catches its own failed read', async () => {
+      const { parent, kid } = await linked()
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p-cb-1' })).request
+      eventCatches = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect((await requestOf(one)).status).toBe('pending')
+      eventCatches = false
+      applyCatches = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(lost)
+      expect(await refusedCode(decideApproval(payload, { guardian: parent, request: one, approve: true }))).toBe('transactionLost')
+      expect((await requestOf(one)).status).toBe('pending')
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'p-cb-1' } } as never, overrideAccess: true })).totalDocs).toBe(0)
+    })
+  })
+
+  describe('when onEvent throws, or a write fails partway', () => {
+    const ok = { saved: ['A', 'B'], threw: null }
+    const linkOf = async (id: unknown) => (await payload.findByID({ collection: 'guardianships' as never, id: id as string, overrideAccess: true })) as Doc
+    const requestOf = async (id: unknown) => (await payload.findByID({ collection: 'guardian-requests' as never, id: id as string, overrideAccess: true })) as Doc
+    const told = (to: User, kind: string) => notices.filter((x) => x.to === String(to.id) && x.kind === kind).length
+
+    it('makes a link by code, and tells both sides and the other guardian, in a transaction or not', async () => {
+      const [first, parent] = [await make(), await make()]
+      const kid = await make(FUTURE)
+      await link(first, kid)
+      const { code } = await createLinkCode(payload, { user: kid })
+      notices.length = 0
+      eventThrows = true
+      let made: { guardianship: unknown } | undefined
+      expect(await hostRoute(parent, undefined, async (req) => (made = await G.useLinkCode(payload, { user: parent, code, req })))).toEqual(ok)
+      expect((await linkOf(made!.guardianship)).status).toBe('active')
+      expect([told(parent, 'guardians:link-made'), told(kid, 'guardians:link-made'), told(first, 'guardians:link-made')]).toEqual([1, 1, 1])
+      const kid2 = await make(FUTURE)
+      const { code: c2 } = await createLinkCode(payload, { user: kid2 })
+      const out = await useLinkCode(payload, { user: parent, code: c2 })
+      expect((await linkOf(out.guardianship)).status).toBe('active')
+      expect(told(kid2, 'guardians:link-made')).toBe(1)
+    })
+
+    it('ends a link, withdraws its suggestions and tells the other side, logging only the event and the error’s name', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      eventThrows = true
+      const logged: unknown[] = []
+      const spy = vi.spyOn(payload.logger, 'error').mockImplementation(((o: unknown) => void logged.push(o)) as never)
+      try {
+        expect(await hostRoute(kid, undefined, (req) => G.endLink(payload, { user: kid, guardianship: g, req }))).toEqual(ok)
+      } finally {
+        spy.mockRestore()
+      }
+      expect((await linkOf(g)).status).toBe('ended')
+      expect((await requestOf(request)).status).toBe('withdrawn')
+      expect(told(parent, 'guardians:link-ended')).toBe(1)
+      expect(logged).toContainEqual(expect.objectContaining({ event: 'link-ended', err: { name: 'Error' } }))
+      const text = JSON.stringify(logged)
+      for (const id of [parent.id, kid.id, g, request]) expect(text).not.toContain(String(id))
+      expect(text).not.toContain('made-up audit failure')
+      // Outside a transaction too.
+      const again = await link(parent, kid)
+      await endLink(payload, { user: parent, guardianship: again })
+      expect((await linkOf(again)).status).toBe('ended')
+      expect(told(kid, 'guardians:link-ended')).toBe(1)
+    })
+
+    it('keeps suggestions and requests, and sends their notices, in a transaction or not', async () => {
+      const [parent, other] = [await make(), await make()]
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      await link(other, kid)
+      const a = await animal(kid)
+      notices.length = 0
+      eventThrows = true
+      let sg: { request: unknown } | undefined
+      expect(await hostRoute(parent, undefined, async (req) => (sg = await G.suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' }, req })))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('pending')
+      expect(told(kid, 'guardians:suggestion')).toBe(1)
+      expect(await hostRoute(kid, undefined, (req) => G.declineSuggestion(payload, { minor: kid, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('declined')
+      expect(told(parent, 'guardians:suggestion-decided')).toBe(1)
+      expect(await hostRoute(kid, undefined, (req) => G.reopenSuggestion(payload, { minor: kid, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('pending')
+      expect(await hostRoute(parent, undefined, (req) => G.withdrawSuggestion(payload, { guardian: parent, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('withdrawn')
+      let asked: { request: unknown } | undefined
+      expect(await hostRoute(kid, undefined, async (req) => (asked = await G.requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-1', req })))).toEqual(ok)
+      expect((await requestOf(asked!.request)).status).toBe('pending')
+      expect([told(parent, 'guardians:approval-requested'), told(other, 'guardians:approval-requested')]).toEqual([1, 1])
+      // Outside a transaction.
+      const two = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'y' } })
+      await declineSuggestion(payload, { minor: kid, request: two.request })
+      await reopenSuggestion(payload, { minor: kid, request: two.request })
+      await withdrawSuggestion(payload, { guardian: parent, request: two.request })
+      expect((await requestOf(two.request)).status).toBe('withdrawn')
+      expect((await requestOf((await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-2' })).request)).status).toBe('pending')
+    })
+
+    it('deletes a kid’s or a guardian’s account, ends the links and tells the other side, in a transaction or not', async () => {
+      const staff = await make(null, 'staff')
+      // onEvent throws for every event of a delete: link-ended and suggestion-withdrawn.
+      const p2 = await make()
+      const kid2 = await make(FUTURE)
+      const g2 = await link(p2, kid2)
+      const a = await animal(kid2)
+      const { request } = await suggest(payload, { guardian: p2, minor: kid2.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      eventThrows = true
+      notices.length = 0
+      expect(await hostRoute(staff, undefined, (req) => payload.delete({ collection: 'users', id: p2.id, overrideAccess: true, req }))).toEqual(ok)
+      expect(await payload.findByID({ collection: 'users', id: p2.id, overrideAccess: true, disableErrors: true })).toBeNull()
+      expect(await linkOf(g2)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      expect((await requestOf(request)).status).toBe('withdrawn')
+      expect(told(kid2, 'guardians:link-ended')).toBe(1)
+      // A kid's account, outside a transaction.
+      const p3 = await make()
+      const kid3 = await make(FUTURE)
+      const g3 = await link(p3, kid3)
+      await payload.delete({ collection: 'users', id: kid3.id, overrideAccess: true })
+      expect(await payload.findByID({ collection: 'users', id: kid3.id, overrideAccess: true, disableErrors: true })).toBeNull()
+      expect(await linkOf(g3)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      expect(told(p3, 'guardians:link-ended')).toBe(1)
+    })
+
+    it('keeps an approval and a suggestion’s approval, and sends their notices, in a transaction or not', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-a1' })).request
+      const two = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-a2' })).request
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Evented' } })
+      notices.length = 0
+      eventThrows = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(ok)
+      await decideApproval(payload, { guardian: parent, request: two, approve: true })
+      await approveSuggestion(payload, { minor: kid, request })
+      expect([(await requestOf(one)).status, (await requestOf(two)).status, (await requestOf(request)).status]).toEqual(['approved', 'approved', 'approved'])
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { in: ['ev-a1', 'ev-a2'] } } as never, overrideAccess: true })).totalDocs).toBe(2)
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Evented')
+      expect(told(kid, 'guardians:approval-decided')).toBe(2)
+      expect(told(parent, 'guardians:suggestion-decided')).toBe(1)
+    })
+
+    // The first write to the kid's requests fails once; everything else works.
+    const failRequestsWriteOnce = () => {
+      const real = payload.db.updateOne.bind(payload.db)
+      let failed = false
+      return vi.spyOn(payload.db, 'updateOne').mockImplementation(((a: { collection: string }) => {
+        if (!failed && a.collection === 'guardian-requests') {
+          failed = true
+          return Promise.reject(new Error('made-up outage'))
+        }
+        return real(a as never)
+      }) as never)
+    }
+    const reads = async (who: User, request: unknown) => (await payload.find({ collection: 'guardian-requests' as never, where: { id: { equals: request } } as never, overrideAccess: false, user: who, depth: 0 })).totalDocs
+
+    it('never leaves an ex-guardian reading the kid’s requests when the requests write fails as a link comes of age', async () => {
+      await endComeOfAge(payload)
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'coa-read' })
+      expect(await reads(parent, request)).toBe(1)
+      await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+      const spy = failRequestsWriteOnce()
+      try {
+        await endComeOfAge(payload)
+      } finally {
+        spy.mockRestore()
+      }
+      // The next run finishes it: the link ends and the ex-guardian reads nothing.
+      await endComeOfAge(payload)
+      expect((await linkOf(g)).status).toBe('ended')
+      expect(await reads(parent, request)).toBe(0)
+      expect(await reads(kid, request)).toBe(1)
+    })
+
+    it('never leaves an ex-guardian reading the kid’s requests when the requests write fails as the link is ended', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'end-read' })
+      const spy = failRequestsWriteOnce()
+      try {
+        expect(await refusedCode(endLink(payload, { user: kid, guardianship: g }))).toBe('made-up outage')
+      } finally {
+        spy.mockRestore()
+      }
+      // Ending it again works, and then the ex-guardian reads nothing.
+      await endLink(payload, { user: kid, guardianship: g })
+      expect((await linkOf(g)).status).toBe('ended')
+      expect(await reads(parent, request)).toBe(0)
+    })
+
+    // Fails the first write that would mark a link ended, once.
+    const failLinkEndOnce = () => {
+      const real = payload.db.updateOne.bind(payload.db)
+      let failed = false
+      return vi.spyOn(payload.db, 'updateOne').mockImplementation(((a: { collection: string }) => {
+        if (!failed && a.collection === 'guardianships') {
+          failed = true
+          return Promise.reject(new Error('made-up outage'))
+        }
+        return real(a as never)
+      }) as never)
+    }
+    const withdrawn = (kid: User) => events.filter((e) => e.type === 'suggestion-withdrawn' && e.target === String(kid.id)).length
+
+    it('announces withdrawn suggestions once, only after the link is marked ended, when that write fails and is retried', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      events.length = 0
+      const spy = failLinkEndOnce()
+      try {
+        expect(await refusedCode(endLink(payload, { user: kid, guardianship: g }))).toBe('made-up outage')
+      } finally {
+        spy.mockRestore()
+      }
+      // The suggestion is already withdrawn and the link still shows active, but nothing has been announced yet.
+      expect([(await linkOf(g)).status, (await requestOf(request)).status, withdrawn(kid)]).toEqual(['active', 'withdrawn', 0])
+      await endLink(payload, { user: kid, guardianship: g })
+      expect([(await linkOf(g)).status, withdrawn(kid)]).toEqual(['ended', 1])
+    })
+
+    it('announces withdrawn suggestions once when endLink and endComeOfAge end the same link at once', async () => {
+      await endComeOfAge(payload)
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+      events.length = 0
+      // Both reach the write that marks the link ended before either makes it.
+      const real = payload.db.updateOne.bind(payload.db)
+      let arrived = 0
+      let both!: () => void
+      const gate = new Promise<void>((r) => (both = r))
+      const spy = vi.spyOn(payload.db, 'updateOne').mockImplementation((async (x: { collection: string }) => {
+        if (x.collection === 'guardianships' && arrived < 2) {
+          if (++arrived === 2) both()
+          await Promise.race([gate, new Promise((r) => setTimeout(r, 2000))])
+        }
+        return real(x as never)
+      }) as never)
+      try {
+        await Promise.all([endLink(payload, { user: kid, guardianship: g }), endComeOfAge(payload)])
+      } finally {
+        spy.mockRestore()
+      }
+      expect(arrived).toBe(2)
+      expect([(await linkOf(g)).status, withdrawn(kid)]).toEqual(['ended', 1])
+    })
+
+    it('never lets a request saved as the link ends give the ex-guardian access, while a linked guardian keeps it', async () => {
+      const [parent, other] = [await make(), await make()]
+      const [kid, kid2] = [await make(FUTURE), await make(FUTURE)]
+      const g = await link(parent, kid)
+      await link(other, kid)
+      // The ex-guardian still has an active link to another kid, which mustn't count for this one.
+      await link(parent, kid2)
+      // Hold the request's save until the link has ended and both clean-up passes have run.
+      const real = payload.db.create.bind(payload.db)
+      let reached!: () => void
+      let release!: () => void
+      const atSave = new Promise<void>((r) => (reached = r))
+      const held = new Promise<void>((r) => (release = r))
+      const spy = vi.spyOn(payload.db, 'create').mockImplementation((async (x: { collection: string }) => {
+        if (x.collection === 'guardian-requests') {
+          reached()
+          await held
+        }
+        return real(x as never)
+      }) as never)
+      let request: unknown
+      try {
+        const asking = requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'held-save' })
+        await atSave
+        await endLink(payload, { user: kid, guardianship: g })
+        release()
+        request = (await asking).request
+      } finally {
+        spy.mockRestore()
+      }
+      expect((await linkOf(g)).status).toBe('ended')
+      // The saved audience still names the ex-guardian; reading checks the link at each read.
+      expect(((await requestOf(request)).audience as Array<{ id?: unknown } | string>).map((a) => String(typeof a === 'object' ? a.id : a))).toContain(String(parent.id))
+      expect(await reads(parent, request)).toBe(0)
+      expect([await reads(other, request), await reads(kid, request)]).toEqual([1, 1])
+    })
+
+    it('ends every link that came of age when one link’s event or write fails', async () => {
+      await endComeOfAge(payload)
+      const pair = async () => {
+        const parent = await make()
+        const kid = await make(FUTURE)
+        const g = await link(parent, kid)
+        await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+        return { parent, kid, g }
+      }
+      const [x, y] = [await pair(), await pair()]
+      notices.length = 0
+      events.length = 0
+      // The first link's came-of-age event throws: both links end, and the second link's event is still recorded.
+      eventThrowsOn = { type: 'came-of-age', times: 1 }
+      expect(await endComeOfAge(payload)).toBe(2)
+      expect([(await linkOf(x.g)).status, (await linkOf(y.g)).status]).toEqual(['ended', 'ended'])
+      expect(events.filter((e) => e.type === 'came-of-age')).toHaveLength(1)
+      for (const p of [x, y]) expect([told(p.kid, 'guardians:came-of-age'), told(p.parent, 'guardians:link-ended')]).toEqual([1, 1])
+      // One link's write fails: the other still ends, and the next run ends the first.
+      const [u, v] = [await pair(), await pair()]
+      const spy = vi.spyOn(payload.db, 'updateOne').mockRejectedValueOnce(new Error('made-up outage'))
+      try {
+        expect(await endComeOfAge(payload)).toBe(1)
+      } finally {
+        spy.mockRestore()
+      }
+      expect([(await linkOf(u.g)).status, (await linkOf(v.g)).status].sort()).toEqual(['active', 'ended'])
+      expect(await endComeOfAge(payload)).toBe(1)
+      expect([(await linkOf(u.g)).status, (await linkOf(v.g)).status]).toEqual(['ended', 'ended'])
+    })
+  })
+
+  it('reads an actor given as a record with an id', async () => {
+    const kid = await make(FUTURE)
+    actingForMode = 'answer'
+    actingForAnswer = { actor: { id: kid.id }, target: kid.id }
+    expect((await G.createLinkCode(payload, { user: kid, req: reqAs(kid) })).role).toBe('minor')
+  })
+})

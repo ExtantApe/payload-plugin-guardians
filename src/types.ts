@@ -42,13 +42,20 @@ export type GuardianEvent = {
   req?: Req
 }
 
+type ActingFor = { actor: ID; target: ID } | null | undefined
+
 export type GuardiansOptions = {
   /** Who is a minor now. Required. Throwing counts as a minor for refusals and as not linkable. */
   isMinor: (user: User, ctx: { now: Date }) => boolean | Promise<boolean>
   /** Who sees every link and request, and ends links as staff. Required; only an answer of exactly true counts. */
   access: { manage: Access }
-  /** Who is acting for whom on this request: the site's switcher (Hats, or its own). Null when acting as themselves. */
-  actingFor: (req: Req) => { actor: ID; target: ID } | null | Promise<{ actor: ID; target: ID } | null>
+  /**
+   * Who is acting for whom on this request: the site's switcher (Hats, or its own). Only null or undefined means
+   * nobody is acting for anyone. Any other answer must name the actor, an account in the users collection, by id or as
+   * a record with one (an id with a space or invisible character at either end, blank text included, 0 and NaN name
+   * nobody), or the plugin counts who is acting as unknown and refuses.
+   */
+  actingFor: (req: Req) => ActingFor | Promise<ActingFor>
   /** Collections holding a minor's own records. */
   records?: RecordCollection[]
   /** Kinds of request a minor sends to a guardian. */
@@ -62,6 +69,10 @@ export type GuardiansOptions = {
   codeHours?: number
   /** Link codes a person may make per day. Default 10. */
   codesPerDay?: number
+  /**
+   * An event for your audit trail. One that fails is logged (the event's type, and the error's name and code) and
+   * passed over, so it never blocks what the event is about. One that loses the caller's transaction fails the call.
+   */
   onEvent?: (event: GuardianEvent) => void | Promise<void>
   /** A notice for a person, when the Notifications plugin isn't installed. */
   onNotice?: (args: { to: ID; kind: string; params: Record<string, string>; link?: string; req?: Req }) => void | Promise<void>

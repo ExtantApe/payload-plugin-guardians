@@ -1,17 +1,19 @@
 import type { CollectionAfterDeleteHook, CollectionSlug, Payload, Where } from 'payload'
 
+import { ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
-import { asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, same, sys } from './util.js'
+import { apart, asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, safeError, same, sys } from './util.js'
 
 type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
 /**
  * A code the signed-in person hands over in person, so the other side can link to them. Nobody looks anyone up by
  * email or name. The creator's side comes from who they are: a minor makes a code for a guardian, an adult for a
- * minor. Returned once; only its hash is kept.
+ * minor. Returned once; only its hash is kept. Made from the person's own session only (`req`).
  */
-export async function createLinkCode(payload: Payload, args: { user: User; req?: Req }): Promise<{ code: string; expiresAt: string; role: 'guardian' | 'minor' }> {
+export async function createLinkCode(payload: Payload, args: { user: User; req: Req }): Promise<{ code: string; expiresAt: string; role: 'guardian' | 'minor' }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notFound', 'That account wasn’t found.', 404))
   const since = new Date(Date.now() - DAY).toISOString()
   const made = await payload.count({ collection: o.codes as CollectionSlug, where: { and: [{ creator: { equals: args.user.id } }, { createdAt: { greater_than: since } }] }, overrideAccess: true })
   if (made.totalDocs >= o.codesPerDay) throw new GuardianError('tooMany', 'That’s a lot of codes today. Please try again tomorrow.', 429)
@@ -22,7 +24,8 @@ export async function createLinkCode(payload: Payload, args: { user: User; req?:
   return { code, expiresAt, role }
 }
 
-const BAD_CODE = () => new GuardianError('badCode', 'That code didn’t work. It may have expired or been used. Ask for a new one.')
+/** One answer for every code that doesn't make a link, so the person entering it learns nothing about who made it. */
+const BAD_CODE = () => new GuardianError('badCode', 'That code didn’t work. It may have expired or been used, or this link isn’t allowed. Ask for a new one.')
 
 /** Every rule for a new link, read inside the transaction. Throws the first that fails. */
 async function checkRules(payload: Payload, guardian: User, minor: User, req: Req) {
@@ -50,10 +53,13 @@ async function kidLimit(payload: Payload, guardian: ID): Promise<number> {
  * The other side enters the code, signed in. The code is claimed with a conditional write, so only one person can
  * use it. The link is made, then the limits are counted including it, ordered by time: under a race, a link past a
  * limit is ended at once with nothing else changed, so two people can't both take the last place. An expired,
- * used or unknown code gets the same answer.
+ * used or unknown code gets the same answer, and so does every rule a link breaks after the code is claimed (an
+ * adult's code entered by an adult, a full limit, and so on): the person entering it learns nothing about who made
+ * it. A refused code is used up. Entered from the person's own session only (`req`).
  */
-export async function useLinkCode(payload: Payload, args: { user: User; code: unknown; req?: Req }): Promise<{ guardianship: ID }> {
+export async function useLinkCode(payload: Payload, args: { user: User; code: unknown; req: Req }): Promise<{ guardianship: ID }> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, BAD_CODE)
   const code = normalCode(args.code)
   if (code.length !== 12) throw BAD_CODE()
   const hash = hashCode(payload.secret, code)
@@ -68,7 +74,18 @@ export async function useLinkCode(payload: Payload, args: { user: User; code: un
   if (!creator) throw BAD_CODE()
   const guardian = found.role === 'guardian' ? creator : args.user
   const minor = found.role === 'guardian' ? args.user : creator
-  await checkRules(payload, guardian, minor, args.req ?? {})
+  try {
+    return await makeLink(payload, guardian, minor, args)
+  } catch (error) {
+    if (error instanceof GuardianError) throw BAD_CODE()
+    throw error
+  }
+}
+
+/** Makes the link once the code is claimed. Any rule it breaks throws, and useLinkCode answers badCode for all. */
+async function makeLink(payload: Payload, guardian: User, minor: User, args: { user: User; req: Req }): Promise<{ guardianship: ID }> {
+  const o = configOf(payload)
+  await checkRules(payload, guardian, minor, args.req)
 
   const now = new Date().toISOString()
   const link = (await payload.create({ collection: o.guardianships as CollectionSlug, data: { guardian: guardian.id, minor: minor.id, status: 'active', startedAt: now, madeBy: args.user.id } as never, ...sys })) as Doc
@@ -89,46 +106,67 @@ export async function useLinkCode(payload: Payload, args: { user: User; code: un
       ? new GuardianError('tooManyKids', 'This guardian already has the most kids an account can have. Staff can raise it.')
       : new GuardianError('tooManyGuardians', `An account can have at most ${o.maxGuardians} guardians.`)
   }
-  await emit(payload, { type: 'link-made', actor: String(args.user.id), target: String(minor.id), via: 'self', ref: { guardianship: String(link.id) }, req: args.req })
+  // The link is saved outside the caller's transaction, so its event and notices get the request without it: a
+  // site callback that fails can't roll back the caller's work, and the link stays made.
+  const after = apart(payload, args.req)
+  await emit(payload, { type: 'link-made', actor: String(args.user.id), target: String(minor.id), via: 'self', ref: { guardianship: String(link.id) }, req: after })
   // Both sides are told, and so is every other guardian the minor already has.
   const others = ((await payload.find({ collection: o.guardianships as CollectionSlug, where: { and: [{ minor: { equals: minor.id } }, { status: { equals: 'active' } }, { id: { not_equals: link.id } }] }, pagination: false, ...sys })).docs as Doc[]).map((d) => idOf(d.guardian)!)
-  for (const to of [guardian.id, minor.id, ...others]) await notice(payload, { to, kind: 'guardians:link-made', params: {}, actor: args.user.id, req: args.req })
+  for (const to of [guardian.id, minor.id, ...others]) await notice(payload, { to, kind: 'guardians:link-made', params: {}, actor: args.user.id, req: after })
   return { guardianship: link.id }
 }
 
-/** Ends a link: either side, or a manager (`asStaff`). Kept, with who ended it and why. */
-export async function endLink(payload: Payload, args: { user: User; guardianship: ID; asStaff?: boolean; req?: Req }): Promise<void> {
+/** Ends a link: either side, or a manager (`asStaff`), from their own session (`req`). Kept, with who ended it and why. */
+export async function endLink(payload: Payload, args: { user: User; guardianship: ID; asStaff?: boolean; req: Req }): Promise<void> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notFound', 'That link wasn’t found.', 404))
   // Staff means the manage rule says so for this request, not just the flag.
   if (args.asStaff && !(await managerSays(payload, o.manage, { req: { ...asReq(payload, args.req), user: args.user } } as never))) throw new GuardianError('notFound', 'That link wasn’t found.', 404)
   const link = (await payload.findByID({ collection: o.guardianships as CollectionSlug, id: args.guardianship, ...sys, disableErrors: true })) as Doc | null
   const mine = link && (same(link.guardian, args.user.id) || same(link.minor, args.user.id))
   if (!link || link.status !== 'active' || (!mine && !args.asStaff)) throw new GuardianError('notFound', 'That link wasn’t found.', 404)
   const reason = args.asStaff && !mine ? 'removed-by-staff' : same(link.guardian, args.user.id) ? 'removed-by-guardian' : 'removed-by-minor'
+  // Access to the kid's requests goes first: if that fails, the link stays active and ending it again works. The
+  // withdrawal is announced only by the call that marks the link ended (see announceWithdrawn).
+  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, undefined, false)
   const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: reason, endedBy: args.user.id } } as never)
   if (!done) return
-  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
-  await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: args.req })
-  for (const to of [link.guardian, link.minor]) if (!same(to, args.user.id)) await notice(payload, { to: idOf(to)!, kind: 'guardians:link-ended', params: {}, req: args.req })
+  await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
+  await announceWithdrawn(payload, idOf(link.guardian)!, idOf(link.minor)!)
+  // Ended outside the caller's transaction: the event and notices get the request without it (see makeLink).
+  const after = apart(payload, args.req)
+  await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: after })
+  for (const to of [link.guardian, link.minor]) if (!same(to, args.user.id)) await notice(payload, { to: idOf(to)!, kind: 'guardians:link-ended', params: {}, req: after })
 }
 
-/** Ends every link whose minor has come of age. Run daily; access stops at once anyway, at each check. */
+/**
+ * Ends every link whose minor has come of age, and gives how many it ended. Run daily; access stops at once anyway,
+ * at each check. A link that fails is logged and left for the next run, and the rest go on.
+ */
 export async function endComeOfAge(payload: Payload): Promise<number> {
   const o = configOf(payload)
   const active = (await payload.find({ collection: o.guardianships as CollectionSlug, where: { status: { equals: 'active' } }, pagination: false, ...sys })).docs as Doc[]
   const seen = new Map<string, boolean>()
   let ended = 0
   for (const link of active) {
-    const id = String(idOf(link.minor))
-    if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
-    if (seen.get(id)) continue
-    const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
-    if (!done) continue
-    await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
-    ended++
-    await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
-    await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
-    await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
+    // One link that fails (a read, a write or a site callback) is logged and skipped, so the rest still end.
+    try {
+      const id = String(idOf(link.minor))
+      if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
+      if (seen.get(id)) continue
+      // Access to the kid's requests goes first: if that fails, the link stays active and the next run tries again.
+      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, undefined, false)
+      const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
+      if (!done) continue
+      ended++
+      await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await announceWithdrawn(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
+      await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
+      await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
+    } catch (error) {
+      payload.logger.error({ err: safeError(error), msg: 'guardians: a link that came of age could not be ended or announced; the next run tries again' })
+    }
   }
   return ended
 }
@@ -136,7 +174,8 @@ export async function endComeOfAge(payload: Payload): Promise<number> {
 /**
  * When an account is deleted, every active link it's on ends with `account-deleted`, inside the delete's
  * transaction. A deleted guardian stops holding one of the minor's places, and their pending suggestions are
- * withdrawn. The other side is told.
+ * withdrawn. The events and the other side's notice go out on the request without the transaction, before the delete
+ * commits: a site callback that fails is logged and passed over, and can't roll the delete back.
  */
 export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) => {
   const payload = req.payload
@@ -147,9 +186,12 @@ export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) 
     const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'account-deleted' }, ...tx } as never)
     if (!done) continue
     await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, req)
-    await emit(payload, { type: 'link-ended', actor: null, target: String(idOf(link.minor)), via: 'system', ref: { guardianship: String(link.id), reason: 'account-deleted' }, req })
     const other = same(link.guardian, id) ? link.minor : link.guardian
-    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req })
+    // Outside the delete's transaction, so a site callback that fails, even one that rolls back what it was given,
+    // can't stop the account being deleted. Both go out before the delete commits.
+    const after = apart(payload, req)
+    await emit(payload, { type: 'link-ended', actor: null, target: String(idOf(link.minor)), via: 'system', ref: { guardianship: String(link.id), reason: 'account-deleted' }, req: after })
+    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req: after })
   }
 }
 
@@ -164,7 +206,7 @@ export async function pruneLinkCodes(payload: Payload): Promise<void> {
  * When a link ends: the ex-guardian's pending suggestions are withdrawn, and they're taken off the audience of the
  * kid's requests, so they no longer read them.
  */
-async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: Req) {
+async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: Req, announce = true) {
   const o = configOf(payload)
   const tx = req?.transactionID ? { req: req as never } : {}
   const shared = (await payload.find({ collection: o.requests as CollectionSlug, where: { and: [{ minor: { equals: minor } }, { audience: { contains: guardian } }] }, pagination: false, ...sys, ...tx })).docs as Doc[]
@@ -175,12 +217,34 @@ async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: 
     data: { status: 'withdrawn', decidedAt: new Date().toISOString() },
     ...tx,
   } as never)
+  if (announce) await announceWithdrawn(payload, guardian, minor)
+}
+
+/**
+ * `suggestion-withdrawn` goes out once per link, from the one call whose write marked it ended, so a failed end, a
+ * retry or two ends racing don't send it early or twice. It can still be missed: if onEvent fails (logged and passed
+ * over), or the process stops between the link being marked ended and this.
+ */
+async function announceWithdrawn(payload: Payload, guardian: ID, minor: ID) {
   await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
 }
 
-/** A manager raises one guardian's kid limit (it never goes below the default). Checked with the manage rule. */
-export async function setKidLimit(payload: Payload, args: { user: User; guardian: ID; limit: number; req?: Req }): Promise<void> {
+/**
+ * Once a link is marked ended, the same clean-up runs again, quietly, for a request or suggestion made while it was
+ * ending. The link is already ended, so a failure here is logged: the person's access through the link has stopped.
+ */
+async function sweepAfterEnd(payload: Payload, guardian: ID, minor: ID) {
+  try {
+    await withdrawPending(payload, guardian, minor, undefined, false)
+  } catch (error) {
+    payload.logger.error({ err: safeError(error), msg: 'guardians: the second clean-up after a link ended failed' })
+  }
+}
+
+/** A manager raises one guardian's kid limit (it never goes below the default), from their own session. Checked with the manage rule. */
+export async function setKidLimit(payload: Payload, args: { user: User; guardian: ID; limit: number; req: Req }): Promise<void> {
   const o = configOf(payload)
+  await ownSession(payload, args.req, args.user, () => new GuardianError('notAllowed', 'Only staff can change a guardian’s limit.', 403))
   if (!(await managerSays(payload, o.manage, { req: { ...asReq(payload, args.req), user: args.user } } as never))) throw new GuardianError('notAllowed', 'Only staff can change a guardian’s limit.', 403)
   if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50) throw new GuardianError('badLimit', 'A limit is a whole number from 1 to 50.')
   const links = (await payload.find({ collection: o.guardianships as CollectionSlug, where: { guardian: { equals: args.guardian } }, pagination: false, ...sys })).docs as Doc[]
