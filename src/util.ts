@@ -73,17 +73,33 @@ export async function loadUser(payload: Payload, id: ID | null, req?: Req): Prom
   return u ? { ...u, collection: configOf(payload).users } : null
 }
 
-/** An event for the site's `onEvent`. If it throws, so does this; if it lost the caller's transaction, this throws `TransactionLost`. */
+/**
+ * An error's name and, when it has one that looks like a code, its code: safe to log. Never its message, which
+ * can carry ids or text from the request.
+ */
+export function safeError(error: unknown): { name?: string; code?: string } {
+  const e = error as { name?: unknown; code?: unknown } | null | undefined
+  const out: { name?: string; code?: string } = {}
+  if (typeof e?.name === 'string') out.name = e.name.slice(0, 40)
+  if ((typeof e?.code === 'string' || typeof e?.code === 'number') && /^[A-Za-z0-9_.-]{1,40}$/.test(String(e.code))) out.code = String(e.code)
+  return out
+}
+
+/**
+ * An event for the site's `onEvent`. One that fails is logged (the event's type, and the error's name and code)
+ * and passed over, like a notice: an audit trail that's down never blocks what the event is about, and never makes
+ * a call throw after its writes are saved. If it lost the caller's transaction, this throws `TransactionLost`.
+ */
 export async function emit(payload: Payload, event: Parameters<NonNullable<Resolved['onEvent']>>[0]) {
   const onEvent = configOf(payload).onEvent
   if (!onEvent) return
   const out = await hostCall(payload, [event.req], () => onEvent(event))
-  if (!out.ok) throw out.error
+  if (!out.ok) payload.logger.error({ event: event.type, err: safeError(out.error), msg: 'guardians: event not recorded' })
 }
 
 /**
  * A notice through the Notifications plugin when it's installed, else the site's own `onNotice`. One that fails is
- * logged (the error's name only) and passed over, so a notifier that's down never blocks what the notice is about.
+ * logged (the notice's kind, and the error's name and code) and passed over, so a notifier that's down never blocks what the notice is about.
  * If it lost the caller's transaction (a Payload write or read it made with `req` failed, caught or not), this
  * throws `TransactionLost`, so nothing goes on as if the transaction were still there.
  */
@@ -93,7 +109,7 @@ export async function notice(payload: Payload, args: { to: ID; kind: string; par
     if (notify) await notify(payload, { recipient: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, actor: args.actor ?? null }, args.req)
     else await configOf(payload).onNotice?.({ to: args.to, kind: args.kind, params: args.params ?? {}, link: args.link, req: args.req })
   })
-  if (!out.ok) payload.logger.error({ kind: args.kind, err: { name: (out.error as Error)?.name }, msg: 'guardians: notice not sent' })
+  if (!out.ok) payload.logger.error({ kind: args.kind, err: safeError(out.error), msg: 'guardians: notice not sent' })
 }
 
 /** The caller's transaction was rolled back while the plugin, or a site callback it ran, was working in it. */

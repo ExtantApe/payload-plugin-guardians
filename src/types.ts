@@ -69,6 +69,10 @@ export type GuardiansOptions = {
   codeHours?: number
   /** Link codes a person may make per day. Default 10. */
   codesPerDay?: number
+  /**
+   * An event for your audit trail. One that fails is logged (the event's type, and the error's name and code) and
+   * passed over, so it never blocks what the event is about. One that loses the caller's transaction fails the call.
+   */
   onEvent?: (event: GuardianEvent) => void | Promise<void>
   /** A notice for a person, when the Notifications plugin isn't installed. */
   onNotice?: (args: { to: ID; kind: string; params: Record<string, string>; link?: string; req?: Req }) => void | Promise<void>

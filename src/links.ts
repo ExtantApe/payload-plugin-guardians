@@ -2,7 +2,7 @@ import type { CollectionAfterDeleteHook, CollectionSlug, Payload, Where } from '
 
 import { ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
-import { apart, asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, same, sys } from './util.js'
+import { apart, asReq, configOf, DAY, managerSays, emit, GuardianError, hashCode, HOUR, idOf, loadUser, minorNow, minorState, newCode, normalCode, notice, safeError, same, sys } from './util.js'
 
 type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -135,23 +135,31 @@ export async function endLink(payload: Payload, args: { user: User; guardianship
   for (const to of [link.guardian, link.minor]) if (!same(to, args.user.id)) await notice(payload, { to: idOf(to)!, kind: 'guardians:link-ended', params: {}, req: after })
 }
 
-/** Ends every link whose minor has come of age. Run daily; access stops at once anyway, at each check. */
+/**
+ * Ends every link whose minor has come of age, and gives how many it ended. Run daily; access stops at once anyway,
+ * at each check. A link that fails is logged and left for the next run, and the rest go on.
+ */
 export async function endComeOfAge(payload: Payload): Promise<number> {
   const o = configOf(payload)
   const active = (await payload.find({ collection: o.guardianships as CollectionSlug, where: { status: { equals: 'active' } }, pagination: false, ...sys })).docs as Doc[]
   const seen = new Map<string, boolean>()
   let ended = 0
   for (const link of active) {
-    const id = String(idOf(link.minor))
-    if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
-    if (seen.get(id)) continue
-    const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
-    if (!done) continue
-    await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
-    ended++
-    await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
-    await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
-    await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
+    // One link that fails (a read, a write or a site callback) is logged and skipped, so the rest still end.
+    try {
+      const id = String(idOf(link.minor))
+      if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
+      if (seen.get(id)) continue
+      const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
+      if (!done) continue
+      ended++
+      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
+      await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
+      await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
+    } catch (error) {
+      payload.logger.error({ err: safeError(error), msg: 'guardians: a link that came of age could not be ended or announced; the next run tries again' })
+    }
   }
   return ended
 }
@@ -159,8 +167,8 @@ export async function endComeOfAge(payload: Payload): Promise<number> {
 /**
  * When an account is deleted, every active link it's on ends with `account-deleted`, inside the delete's
  * transaction. A deleted guardian stops holding one of the minor's places, and their pending suggestions are
- * withdrawn. The other side is told, outside the transaction. The event is recorded inside it: a failing `onEvent`
- * rolls the delete back.
+ * withdrawn. The events and the other side's notice go out on the request without the transaction, before the delete
+ * commits: a site callback that fails is logged and passed over, and can't roll the delete back.
  */
 export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) => {
   const payload = req.payload
@@ -171,11 +179,12 @@ export const endLinksOfDeleted: CollectionAfterDeleteHook = async ({ id, req }) 
     const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'account-deleted' }, ...tx } as never)
     if (!done) continue
     await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, req)
-    await emit(payload, { type: 'link-ended', actor: null, target: String(idOf(link.minor)), via: 'system', ref: { guardianship: String(link.id), reason: 'account-deleted' }, req })
     const other = same(link.guardian, id) ? link.minor : link.guardian
-    // Outside the delete's transaction, so a notifier that fails, even one that rolls back what it was given,
-    // can't stop the account being deleted. It's sent before the delete commits.
-    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req: apart(payload, req) })
+    // Outside the delete's transaction, so a site callback that fails, even one that rolls back what it was given,
+    // can't stop the account being deleted. Both go out before the delete commits.
+    const after = apart(payload, req)
+    await emit(payload, { type: 'link-ended', actor: null, target: String(idOf(link.minor)), via: 'system', ref: { guardianship: String(link.id), reason: 'account-deleted' }, req: after })
+    await notice(payload, { to: idOf(other)!, kind: 'guardians:link-ended', params: {}, req: after })
   }
 }
 

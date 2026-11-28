@@ -2,6 +2,26 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: a failed event is passed over, like a notice
+
+181 tests, run twice (6 added, in `when onEvent throws`; 1 changed).
+
+| Promise | Test |
+| --- | --- |
+| `useLinkCode` with `onEvent` throwing makes the link, in a host transaction (A and B saved) and outside one, and tells both sides and the minor's other guardian | `makes a link by code, and tells both sides…` |
+| `endLink` the same: the link ends, its suggestions are withdrawn, the other side is told, and the log has the event's type and error name only, with no ids or message | `ends a link, withdraws its suggestions…` |
+| `suggest`, `declineSuggestion`, `reopenSuggestion`, `withdrawSuggestion` and `requestApproval` keep their writes and send their notices (every guardian for a request), in a host transaction and outside one | `keeps suggestions and requests…` |
+| Deleting a guardian (in a host transaction) or a kid (outside one) goes through with both delete events throwing; links end with `account-deleted`, the suggestion is withdrawn, the other side is told | `deletes a kid’s or a guardian’s account…` |
+| `decideApproval` and `approveSuggestion` keep the decision and the applied change, and send their notices | `keeps an approval and a suggestion’s approval…` |
+| `endComeOfAge` ends every link when one link's event throws, and still records the next link's event; one link's failed write leaves only that link for the next run | `ends every link that came of age…` |
+| A delete that fails partway leaves the account, link, suggestion and audience as they were | `keeps the account and its links when the delete fails partway…` (changed: a failed requests write stands in for the throwing `onEvent`, which no longer fails a delete) |
+
+On 8d65002 the 6 new tests fail; the changed test passes there too. Mutation check in place: rethrowing in `endComeOfAge`'s per-link catch fails the come-of-age test.
+
+Kept blocking on purpose: an approval's `apply`, the change itself, so the request stays pending if it fails. A lost transaction still throws `TransactionLost`; the functions whose writes don't join a transaction give `onEvent` and the notifier a request without one, so it can't throw after their writes are saved.
+
+Gaps skipped: a notifier or `onEvent` writing a just-ended link with no session during a delete (MongoDB holds it until the transaction times out, about 87 seconds; Payload has no after-commit hook, so the README states it), a `TransactionLost` from `onEvent` inside an approval (the existing `throws when onEvent … catches its own failed read` covers it), and the SQL adapter.
+
 ## 2026-11-27: a failed notice is passed over, and a lost transaction fails the call
 
 175 tests (9 added, in `when a notifier is down, or a site callback loses the transaction`; 1 changed).

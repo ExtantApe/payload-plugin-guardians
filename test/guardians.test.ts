@@ -22,6 +22,8 @@ let isMinorThrows = false
 let applyThrows = false
 let applyConflicts = false
 let eventThrows = false
+// onEvent throws for this many events of one type, then works again.
+let eventThrowsOn: { type: string; times: number } | null = null
 let actingForMode: 'normal' | 'throws' | 'noActor' | 'answer' = 'normal'
 let actingForAnswer: unknown
 // Site code that reads through Payload with the request it was given, and the read fails.
@@ -165,6 +167,7 @@ beforeAll(async () => {
         },
         onEvent: async (e) => {
           if (eventThrows) throw new Error('made-up audit failure')
+          if (eventThrowsOn && eventThrowsOn.type === e.type && eventThrowsOn.times-- > 0) throw new Error('made-up audit failure')
           if (eventCatches && e.req) await failingRead(e.req).catch(() => undefined)
           events.push({ ...e, req: undefined })
         },
@@ -196,6 +199,7 @@ beforeEach(() => {
   applyThrows = false
   applyConflicts = false
   eventThrows = false
+  eventThrowsOn = null
   actingForMode = 'normal'
   usersAfterReadFails = null
   actingForReadFails = false
@@ -915,16 +919,19 @@ describe('the final security read', () => {
     expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'busy' } } as never, overrideAccess: true })).totalDocs).toBe(1)
   })
 
-  it('keeps the account and its links when the delete fails partway (onEvent throws)', async () => {
+  it('keeps the account and its links when the delete fails partway (a write to the requests fails)', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
     const g = await link(parent, kid)
     const a = await animal(kid)
     const sg = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
     const r = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'kept' })
-    eventThrows = true
-    await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
-    eventThrows = false
+    const spy = vi.spyOn(payload.db, 'updateMany').mockRejectedValueOnce(new Error('made-up outage'))
+    try {
+      await expect(payload.delete({ collection: 'users', id: parent.id, overrideAccess: true })).rejects.toThrow()
+    } finally {
+      spy.mockRestore()
+    }
     expect(await payload.findByID({ collection: 'users', id: parent.id, overrideAccess: true, disableErrors: true })).not.toBeNull()
     expect(((await payload.findByID({ collection: 'guardianships' as never, id: g as string, overrideAccess: true })) as Doc).status).toBe('active')
     expect(((await payload.findByID({ collection: 'guardian-requests' as never, id: sg.request as string, overrideAccess: true })) as Doc).status).toBe('pending')
@@ -1555,6 +1562,167 @@ describe('decisions on an account need that person’s own session', () => {
       expect(await refusedCode(decideApproval(payload, { guardian: parent, request: one, approve: true }))).toBe('transactionLost')
       expect((await requestOf(one)).status).toBe('pending')
       expect((await payload.count({ collection: 'joined' as never, where: { what: { equals: 'p-cb-1' } } as never, overrideAccess: true })).totalDocs).toBe(0)
+    })
+  })
+
+  describe('when onEvent throws', () => {
+    const ok = { saved: ['A', 'B'], threw: null }
+    const linkOf = async (id: unknown) => (await payload.findByID({ collection: 'guardianships' as never, id: id as string, overrideAccess: true })) as Doc
+    const requestOf = async (id: unknown) => (await payload.findByID({ collection: 'guardian-requests' as never, id: id as string, overrideAccess: true })) as Doc
+    const told = (to: User, kind: string) => notices.filter((x) => x.to === String(to.id) && x.kind === kind).length
+
+    it('makes a link by code, and tells both sides and the other guardian, in a transaction or not', async () => {
+      const [first, parent] = [await make(), await make()]
+      const kid = await make(FUTURE)
+      await link(first, kid)
+      const { code } = await createLinkCode(payload, { user: kid })
+      notices.length = 0
+      eventThrows = true
+      let made: { guardianship: unknown } | undefined
+      expect(await hostRoute(parent, undefined, async (req) => (made = await G.useLinkCode(payload, { user: parent, code, req })))).toEqual(ok)
+      expect((await linkOf(made!.guardianship)).status).toBe('active')
+      expect([told(parent, 'guardians:link-made'), told(kid, 'guardians:link-made'), told(first, 'guardians:link-made')]).toEqual([1, 1, 1])
+      const kid2 = await make(FUTURE)
+      const { code: c2 } = await createLinkCode(payload, { user: kid2 })
+      const out = await useLinkCode(payload, { user: parent, code: c2 })
+      expect((await linkOf(out.guardianship)).status).toBe('active')
+      expect(told(kid2, 'guardians:link-made')).toBe(1)
+    })
+
+    it('ends a link, withdraws its suggestions and tells the other side, logging only the event and the error’s name', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      eventThrows = true
+      const logged: unknown[] = []
+      const spy = vi.spyOn(payload.logger, 'error').mockImplementation(((o: unknown) => void logged.push(o)) as never)
+      try {
+        expect(await hostRoute(kid, undefined, (req) => G.endLink(payload, { user: kid, guardianship: g, req }))).toEqual(ok)
+      } finally {
+        spy.mockRestore()
+      }
+      expect((await linkOf(g)).status).toBe('ended')
+      expect((await requestOf(request)).status).toBe('withdrawn')
+      expect(told(parent, 'guardians:link-ended')).toBe(1)
+      expect(logged).toContainEqual(expect.objectContaining({ event: 'link-ended', err: { name: 'Error' } }))
+      const text = JSON.stringify(logged)
+      for (const id of [parent.id, kid.id, g, request]) expect(text).not.toContain(String(id))
+      expect(text).not.toContain('made-up audit failure')
+      // Outside a transaction too.
+      const again = await link(parent, kid)
+      await endLink(payload, { user: parent, guardianship: again })
+      expect((await linkOf(again)).status).toBe('ended')
+      expect(told(kid, 'guardians:link-ended')).toBe(1)
+    })
+
+    it('keeps suggestions and requests, and sends their notices, in a transaction or not', async () => {
+      const [parent, other] = [await make(), await make()]
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      await link(other, kid)
+      const a = await animal(kid)
+      notices.length = 0
+      eventThrows = true
+      let sg: { request: unknown } | undefined
+      expect(await hostRoute(parent, undefined, async (req) => (sg = await G.suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' }, req })))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('pending')
+      expect(told(kid, 'guardians:suggestion')).toBe(1)
+      expect(await hostRoute(kid, undefined, (req) => G.declineSuggestion(payload, { minor: kid, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('declined')
+      expect(told(parent, 'guardians:suggestion-decided')).toBe(1)
+      expect(await hostRoute(kid, undefined, (req) => G.reopenSuggestion(payload, { minor: kid, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('pending')
+      expect(await hostRoute(parent, undefined, (req) => G.withdrawSuggestion(payload, { guardian: parent, request: sg!.request as string, req }))).toEqual(ok)
+      expect((await requestOf(sg!.request)).status).toBe('withdrawn')
+      let asked: { request: unknown } | undefined
+      expect(await hostRoute(kid, undefined, async (req) => (asked = await G.requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-1', req })))).toEqual(ok)
+      expect((await requestOf(asked!.request)).status).toBe('pending')
+      expect([told(parent, 'guardians:approval-requested'), told(other, 'guardians:approval-requested')]).toEqual([1, 1])
+      // Outside a transaction.
+      const two = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'y' } })
+      await declineSuggestion(payload, { minor: kid, request: two.request })
+      await reopenSuggestion(payload, { minor: kid, request: two.request })
+      await withdrawSuggestion(payload, { guardian: parent, request: two.request })
+      expect((await requestOf(two.request)).status).toBe('withdrawn')
+      expect((await requestOf((await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-2' })).request)).status).toBe('pending')
+    })
+
+    it('deletes a kid’s or a guardian’s account, ends the links and tells the other side, in a transaction or not', async () => {
+      const staff = await make(null, 'staff')
+      // onEvent throws for every event of a delete: link-ended and suggestion-withdrawn.
+      const p2 = await make()
+      const kid2 = await make(FUTURE)
+      const g2 = await link(p2, kid2)
+      const a = await animal(kid2)
+      const { request } = await suggest(payload, { guardian: p2, minor: kid2.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      eventThrows = true
+      notices.length = 0
+      expect(await hostRoute(staff, undefined, (req) => payload.delete({ collection: 'users', id: p2.id, overrideAccess: true, req }))).toEqual(ok)
+      expect(await payload.findByID({ collection: 'users', id: p2.id, overrideAccess: true, disableErrors: true })).toBeNull()
+      expect(await linkOf(g2)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      expect((await requestOf(request)).status).toBe('withdrawn')
+      expect(told(kid2, 'guardians:link-ended')).toBe(1)
+      // A kid's account, outside a transaction.
+      const p3 = await make()
+      const kid3 = await make(FUTURE)
+      const g3 = await link(p3, kid3)
+      await payload.delete({ collection: 'users', id: kid3.id, overrideAccess: true })
+      expect(await payload.findByID({ collection: 'users', id: kid3.id, overrideAccess: true, disableErrors: true })).toBeNull()
+      expect(await linkOf(g3)).toMatchObject({ status: 'ended', endReason: 'account-deleted' })
+      expect(told(p3, 'guardians:link-ended')).toBe(1)
+    })
+
+    it('keeps an approval and a suggestion’s approval, and sends their notices, in a transaction or not', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      await link(parent, kid)
+      const one = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-a1' })).request
+      const two = (await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'ev-a2' })).request
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'Evented' } })
+      notices.length = 0
+      eventThrows = true
+      expect(await hostRoute(parent, undefined, (req) => G.decideApproval(payload, { guardian: parent, request: one, approve: true, req }))).toEqual(ok)
+      await decideApproval(payload, { guardian: parent, request: two, approve: true })
+      await approveSuggestion(payload, { minor: kid, request })
+      expect([(await requestOf(one)).status, (await requestOf(two)).status, (await requestOf(request)).status]).toEqual(['approved', 'approved', 'approved'])
+      expect((await payload.count({ collection: 'joined' as never, where: { what: { in: ['ev-a1', 'ev-a2'] } } as never, overrideAccess: true })).totalDocs).toBe(2)
+      expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Evented')
+      expect(told(kid, 'guardians:approval-decided')).toBe(2)
+      expect(told(parent, 'guardians:suggestion-decided')).toBe(1)
+    })
+
+    it('ends every link that came of age when one link’s event or write fails', async () => {
+      await endComeOfAge(payload)
+      const pair = async () => {
+        const parent = await make()
+        const kid = await make(FUTURE)
+        const g = await link(parent, kid)
+        await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+        return { parent, kid, g }
+      }
+      const [x, y] = [await pair(), await pair()]
+      notices.length = 0
+      events.length = 0
+      // The first link's came-of-age event throws: both links end, and the second link's event is still recorded.
+      eventThrowsOn = { type: 'came-of-age', times: 1 }
+      expect(await endComeOfAge(payload)).toBe(2)
+      expect([(await linkOf(x.g)).status, (await linkOf(y.g)).status]).toEqual(['ended', 'ended'])
+      expect(events.filter((e) => e.type === 'came-of-age')).toHaveLength(1)
+      for (const p of [x, y]) expect([told(p.kid, 'guardians:came-of-age'), told(p.parent, 'guardians:link-ended')]).toEqual([1, 1])
+      // One link's write fails: the other still ends, and the next run ends the first.
+      const [u, v] = [await pair(), await pair()]
+      const spy = vi.spyOn(payload.db, 'updateOne').mockRejectedValueOnce(new Error('made-up outage'))
+      try {
+        expect(await endComeOfAge(payload)).toBe(1)
+      } finally {
+        spy.mockRestore()
+      }
+      expect([(await linkOf(u.g)).status, (await linkOf(v.g)).status].sort()).toEqual(['active', 'ended'])
+      expect(await endComeOfAge(payload)).toBe(1)
+      expect([(await linkOf(u.g)).status, (await linkOf(v.g)).status]).toEqual(['ended', 'ended'])
     })
   })
 
