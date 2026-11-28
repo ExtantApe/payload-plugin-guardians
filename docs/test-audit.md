@@ -2,6 +2,20 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: the withdrawal event goes out once, and audience access needs an active link
+
+186 tests, run twice (3 added, in `when onEvent throws, or a write fails partway`).
+
+| Promise | Test |
+| --- | --- |
+| A failed link-end write sends no `suggestion-withdrawn`, with the suggestion withdrawn and the link still active; the retry ends the link and sends exactly one | `announces withdrawn suggestions once, only after the link is marked ended…` |
+| `endLink` and `endComeOfAge` both reaching the link-end write for one link send one `suggestion-withdrawn` | `announces withdrawn suggestions once when endLink and endComeOfAge…` |
+| A request saved after the link ended and both clean-up passes ran still lists the ex-guardian, who reads nothing, even with an active link to another kid; the kid and a still-linked guardian read it | `never lets a request saved as the link ends give the ex-guardian access…` |
+
+On ec8f1ce all three fail: the event went out before the write (once for the failed call, again on retry, twice in the race), and the held request stayed readable by the ex-guardian.
+
+Gaps skipped: the active-link read inside access failing (it refuses audience access and logs; a stand-in failure would need to tell that read from the request read), and the process stopping between the link-end write and the event (the README states the event can be missed).
+
 ## 2026-11-27: ending a link takes away access to the kid's requests first
 
 183 tests, run twice (2 added, in `when onEvent throws, or a write fails partway`).

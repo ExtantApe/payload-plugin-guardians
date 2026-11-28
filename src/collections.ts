@@ -1,17 +1,20 @@
-import type { Access, CollectionConfig } from 'payload'
+import type { Access, CollectionConfig, CollectionSlug, Where } from 'payload'
 
 import type { Resolved } from './types.js'
-import { hostCall, managerSays } from './util.js'
+import { hostCall, idOf, managerSays, safeError, sys } from './util.js'
 
 const nobody: Access = () => false
 const isManager = (o: Resolved) => async (args: Parameters<Access>[0]) => managerSays(args.req.payload, o.manage, args)
 
 /**
  * The two sides of a link or request, and managers. Others see nothing. If the manage rule throws, nobody does; if
- * it lost the caller's transaction, the read fails (`TransactionLost`).
+ * it lost the caller's transaction, the read fails (`TransactionLost`). `linked` fields (a request's audience) only
+ * count for the minors the reader has an active link to now, read from saved data at each check: a stale audience
+ * entry, such as one saved by a request that raced the link ending, gives no access. If that read fails, they don't
+ * count.
  */
 const sides =
-  (o: Resolved, fields: string[]): Access =>
+  (o: Resolved, fields: string[], linked: string[] = []): Access =>
   async (args) => {
     const out = await hostCall(args.req.payload, [args.req], () => o.manage(args))
     if (!out.ok) {
@@ -21,8 +24,24 @@ const sides =
     if (out.value === true) return true
     const u = args.req.user
     if (!u || u.collection !== o.users) return false
-    return { or: fields.map((f) => ({ [f]: { equals: u.id } })) }
+    const or: Where[] = fields.map((f) => ({ [f]: { equals: u.id } }))
+    if (linked.length) {
+      const minors = await linkedMinors(o, args.req.payload, u.id)
+      if (minors.length) for (const f of linked) or.push({ and: [{ [f]: { equals: u.id } }, { minor: { in: minors } }] })
+    }
+    return { or }
   }
+
+/** The minors a guardian has an active link to, outside any transaction. Empty if the read fails. */
+async function linkedMinors(o: Resolved, payload: Parameters<Access>[0]['req']['payload'], guardian: unknown): Promise<unknown[]> {
+  try {
+    const links = await payload.find({ collection: o.guardianships as CollectionSlug, where: { and: [{ guardian: { equals: guardian } }, { status: { equals: 'active' } }] }, pagination: false, ...sys })
+    return links.docs.map((d) => idOf((d as Record<string, unknown>).minor)).filter((m) => m != null)
+  } catch (error) {
+    payload.logger.error({ err: safeError(error), msg: 'guardians: active links could not be read, so audience access is refused' })
+    return []
+  }
+}
 
 const who = (name: string, o: Resolved) => ({ name, type: 'relationship' as const, relationTo: o.users as never, admin: { readOnly: true } })
 
@@ -66,7 +85,7 @@ export const requestsCollection = (o: Resolved): CollectionConfig => ({
   labels: { singular: 'Guardian request', plural: 'Guardian requests' },
   admin: { group: o.adminGroup, defaultColumns: ['direction', 'kind', 'minor', 'status', 'createdAt'] },
   // The minor, the guardian who suggested (to-minor), and the guardians a request went to while they're linked.
-  access: { read: sides(o, ['minor', 'guardian', 'audience']), create: nobody, update: nobody, delete: nobody },
+  access: { read: sides(o, ['minor', 'guardian'], ['audience']), create: nobody, update: nobody, delete: nobody },
   timestamps: true,
   indexes: [{ fields: ['minor', 'status'] }],
   fields: [

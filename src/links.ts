@@ -126,11 +126,13 @@ export async function endLink(payload: Payload, args: { user: User; guardianship
   const mine = link && (same(link.guardian, args.user.id) || same(link.minor, args.user.id))
   if (!link || link.status !== 'active' || (!mine && !args.asStaff)) throw new GuardianError('notFound', 'That link wasn’t found.', 404)
   const reason = args.asStaff && !mine ? 'removed-by-staff' : same(link.guardian, args.user.id) ? 'removed-by-guardian' : 'removed-by-minor'
-  // Access to the kid's requests goes first: if that fails, the link stays active and ending it again works.
-  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
+  // Access to the kid's requests goes first: if that fails, the link stays active and ending it again works. The
+  // withdrawal is announced only by the call that marks the link ended (see announceWithdrawn).
+  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, undefined, false)
   const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: reason, endedBy: args.user.id } } as never)
   if (!done) return
   await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
+  await announceWithdrawn(payload, idOf(link.guardian)!, idOf(link.minor)!)
   // Ended outside the caller's transaction: the event and notices get the request without it (see makeLink).
   const after = apart(payload, args.req)
   await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: after })
@@ -153,11 +155,12 @@ export async function endComeOfAge(payload: Payload): Promise<number> {
       if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
       if (seen.get(id)) continue
       // Access to the kid's requests goes first: if that fails, the link stays active and the next run tries again.
-      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!, undefined, false)
       const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
       if (!done) continue
       ended++
       await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await announceWithdrawn(payload, idOf(link.guardian)!, idOf(link.minor)!)
       await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
       await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
       await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
@@ -214,7 +217,16 @@ async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: 
     data: { status: 'withdrawn', decidedAt: new Date().toISOString() },
     ...tx,
   } as never)
-  if (announce) await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
+  if (announce) await announceWithdrawn(payload, guardian, minor)
+}
+
+/**
+ * `suggestion-withdrawn` goes out once per link, from the one call whose write marked it ended, so a failed end, a
+ * retry or two ends racing don't send it early or twice. It can still be missed: if onEvent fails (logged and passed
+ * over), or the process stops between the link being marked ended and this.
+ */
+async function announceWithdrawn(payload: Payload, guardian: ID, minor: ID) {
+  await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
 }
 
 /**

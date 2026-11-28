@@ -1746,6 +1746,104 @@ describe('decisions on an account need that person’s own session', () => {
       expect(await reads(parent, request)).toBe(0)
     })
 
+    // Fails the first write that would mark a link ended, once.
+    const failLinkEndOnce = () => {
+      const real = payload.db.updateOne.bind(payload.db)
+      let failed = false
+      return vi.spyOn(payload.db, 'updateOne').mockImplementation(((a: { collection: string }) => {
+        if (!failed && a.collection === 'guardianships') {
+          failed = true
+          return Promise.reject(new Error('made-up outage'))
+        }
+        return real(a as never)
+      }) as never)
+    }
+    const withdrawn = (kid: User) => events.filter((e) => e.type === 'suggestion-withdrawn' && e.target === String(kid.id)).length
+
+    it('announces withdrawn suggestions once, only after the link is marked ended, when that write fails and is retried', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const a = await animal(kid)
+      const { request } = await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })
+      events.length = 0
+      const spy = failLinkEndOnce()
+      try {
+        expect(await refusedCode(endLink(payload, { user: kid, guardianship: g }))).toBe('made-up outage')
+      } finally {
+        spy.mockRestore()
+      }
+      // The suggestion is already withdrawn and the link still shows active, but nothing has been announced yet.
+      expect([(await linkOf(g)).status, (await requestOf(request)).status, withdrawn(kid)]).toEqual(['active', 'withdrawn', 0])
+      await endLink(payload, { user: kid, guardianship: g })
+      expect([(await linkOf(g)).status, withdrawn(kid)]).toEqual(['ended', 1])
+    })
+
+    it('announces withdrawn suggestions once when endLink and endComeOfAge end the same link at once', async () => {
+      await endComeOfAge(payload)
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+      events.length = 0
+      // Both reach the write that marks the link ended before either makes it.
+      const real = payload.db.updateOne.bind(payload.db)
+      let arrived = 0
+      let both!: () => void
+      const gate = new Promise<void>((r) => (both = r))
+      const spy = vi.spyOn(payload.db, 'updateOne').mockImplementation((async (x: { collection: string }) => {
+        if (x.collection === 'guardianships' && arrived < 2) {
+          if (++arrived === 2) both()
+          await Promise.race([gate, new Promise((r) => setTimeout(r, 2000))])
+        }
+        return real(x as never)
+      }) as never)
+      try {
+        await Promise.all([endLink(payload, { user: kid, guardianship: g }), endComeOfAge(payload)])
+      } finally {
+        spy.mockRestore()
+      }
+      expect(arrived).toBe(2)
+      expect([(await linkOf(g)).status, withdrawn(kid)]).toEqual(['ended', 1])
+    })
+
+    it('never lets a request saved as the link ends give the ex-guardian access, while a linked guardian keeps it', async () => {
+      const [parent, other] = [await make(), await make()]
+      const [kid, kid2] = [await make(FUTURE), await make(FUTURE)]
+      const g = await link(parent, kid)
+      await link(other, kid)
+      // The ex-guardian still has an active link to another kid, which mustn't count for this one.
+      await link(parent, kid2)
+      // Hold the request's save until the link has ended and both clean-up passes have run.
+      const real = payload.db.create.bind(payload.db)
+      let reached!: () => void
+      let release!: () => void
+      const atSave = new Promise<void>((r) => (reached = r))
+      const held = new Promise<void>((r) => (release = r))
+      const spy = vi.spyOn(payload.db, 'create').mockImplementation((async (x: { collection: string }) => {
+        if (x.collection === 'guardian-requests') {
+          reached()
+          await held
+        }
+        return real(x as never)
+      }) as never)
+      let request: unknown
+      try {
+        const asking = requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'held-save' })
+        await atSave
+        await endLink(payload, { user: kid, guardianship: g })
+        release()
+        request = (await asking).request
+      } finally {
+        spy.mockRestore()
+      }
+      expect((await linkOf(g)).status).toBe('ended')
+      // The saved audience still names the ex-guardian; reading checks the link at each read.
+      expect(((await requestOf(request)).audience as Array<{ id?: unknown } | string>).map((a) => String(typeof a === 'object' ? a.id : a))).toContain(String(parent.id))
+      expect(await reads(parent, request)).toBe(0)
+      expect([await reads(other, request), await reads(kid, request)]).toEqual([1, 1])
+    })
+
     it('ends every link that came of age when one link’s event or write fails', async () => {
       await endComeOfAge(payload)
       const pair = async () => {
