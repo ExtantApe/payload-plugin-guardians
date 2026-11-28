@@ -2,6 +2,12 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: 0.2.0
+
+186 tests, run twice for the version bump. No code or tests changed, so no tests were added. The changelog and README were checked against `src/` for the extra access query: it runs for every signed-in account in the users collection that isn't a manager, kids included.
+
+Gaps skipped: no test counts that extra query; the tests cover who can and can't read a request. The other gaps are in the entries below and the changelog.
+
 ## 2026-11-27: the withdrawal event goes out once, and audience access needs an active link
 
 186 tests, run twice (3 added, in `when onEvent throws, or a write fails partway`).

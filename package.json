@@ -1,6 +1,6 @@
 {
   "name": "@extantape/payload-plugin-guardians",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Guardians for Payload: link a minor's account to up to two guardians, turn a guardian's changes to the minor's records into suggestions the minor decides, and route the minor's bigger requests to a guardian.",
   "homepage": "https://github.com/ExtantApe/payload-plugin-guardians#readme",
   "bugs": {
