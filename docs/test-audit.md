@@ -2,9 +2,22 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-11-27: ending a link takes away access to the kid's requests first
+
+183 tests, run twice (2 added, in `when onEvent throws, or a write fails partway`).
+
+| Promise | Test |
+| --- | --- |
+| A requests write that fails once during `endComeOfAge` leaves no ex-guardian reading the kid's request: the next run ends the link, the guardian reads nothing, the kid still does | `never leaves an ex-guardian reading … as a link comes of age` |
+| The same for `endLink`: the failed call throws, calling it again ends the link, and the guardian reads nothing | `never leaves an ex-guardian reading … as the link is ended` |
+
+On 131c1af both fail: the link was already ended, so the next run ended nothing and a second `endLink` answered `notFound`, with the guardian still reading.
+
+Gaps skipped: the second, quiet clean-up failing after a request was made while the link was ending (a race on top of an outage; it's logged), and a notifier or `onEvent` that never returns (the README tells sites to give theirs a timeout).
+
 ## 2026-11-27: a failed event is passed over, like a notice
 
-181 tests, run twice (6 added, in `when onEvent throws`; 1 changed).
+181 tests, run twice (6 added, in `when onEvent throws`, since renamed `when onEvent throws, or a write fails partway`; 1 changed).
 
 | Promise | Test |
 | --- | --- |

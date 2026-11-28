@@ -1565,7 +1565,7 @@ describe('decisions on an account need that person’s own session', () => {
     })
   })
 
-  describe('when onEvent throws', () => {
+  describe('when onEvent throws, or a write fails partway', () => {
     const ok = { saved: ['A', 'B'], threw: null }
     const linkOf = async (id: unknown) => (await payload.findByID({ collection: 'guardianships' as never, id: id as string, overrideAccess: true })) as Doc
     const requestOf = async (id: unknown) => (await payload.findByID({ collection: 'guardian-requests' as never, id: id as string, overrideAccess: true })) as Doc
@@ -1692,6 +1692,58 @@ describe('decisions on an account need that person’s own session', () => {
       expect(((await payload.findByID({ collection: 'animals' as never, id: a.id, overrideAccess: true })) as Doc).name).toBe('Evented')
       expect(told(kid, 'guardians:approval-decided')).toBe(2)
       expect(told(parent, 'guardians:suggestion-decided')).toBe(1)
+    })
+
+    // The first write to the kid's requests fails once; everything else works.
+    const failRequestsWriteOnce = () => {
+      const real = payload.db.updateOne.bind(payload.db)
+      let failed = false
+      return vi.spyOn(payload.db, 'updateOne').mockImplementation(((a: { collection: string }) => {
+        if (!failed && a.collection === 'guardian-requests') {
+          failed = true
+          return Promise.reject(new Error('made-up outage'))
+        }
+        return real(a as never)
+      }) as never)
+    }
+    const reads = async (who: User, request: unknown) => (await payload.find({ collection: 'guardian-requests' as never, where: { id: { equals: request } } as never, overrideAccess: false, user: who, depth: 0 })).totalDocs
+
+    it('never leaves an ex-guardian reading the kid’s requests when the requests write fails as a link comes of age', async () => {
+      await endComeOfAge(payload)
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'coa-read' })
+      expect(await reads(parent, request)).toBe(1)
+      await payload.update({ collection: 'users', id: kid.id, data: { minorUntil: PAST } as never, overrideAccess: true })
+      const spy = failRequestsWriteOnce()
+      try {
+        await endComeOfAge(payload)
+      } finally {
+        spy.mockRestore()
+      }
+      // The next run finishes it: the link ends and the ex-guardian reads nothing.
+      await endComeOfAge(payload)
+      expect((await linkOf(g)).status).toBe('ended')
+      expect(await reads(parent, request)).toBe(0)
+      expect(await reads(kid, request)).toBe(1)
+    })
+
+    it('never leaves an ex-guardian reading the kid’s requests when the requests write fails as the link is ended', async () => {
+      const parent = await make()
+      const kid = await make(FUTURE)
+      const g = await link(parent, kid)
+      const { request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'end-read' })
+      const spy = failRequestsWriteOnce()
+      try {
+        expect(await refusedCode(endLink(payload, { user: kid, guardianship: g }))).toBe('made-up outage')
+      } finally {
+        spy.mockRestore()
+      }
+      // Ending it again works, and then the ex-guardian reads nothing.
+      await endLink(payload, { user: kid, guardianship: g })
+      expect((await linkOf(g)).status).toBe('ended')
+      expect(await reads(parent, request)).toBe(0)
     })
 
     it('ends every link that came of age when one link’s event or write fails', async () => {

@@ -126,9 +126,11 @@ export async function endLink(payload: Payload, args: { user: User; guardianship
   const mine = link && (same(link.guardian, args.user.id) || same(link.minor, args.user.id))
   if (!link || link.status !== 'active' || (!mine && !args.asStaff)) throw new GuardianError('notFound', 'That link wasn’t found.', 404)
   const reason = args.asStaff && !mine ? 'removed-by-staff' : same(link.guardian, args.user.id) ? 'removed-by-guardian' : 'removed-by-minor'
+  // Access to the kid's requests goes first: if that fails, the link stays active and ending it again works.
+  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
   const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: reason, endedBy: args.user.id } } as never)
   if (!done) return
-  await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
+  await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
   // Ended outside the caller's transaction: the event and notices get the request without it (see makeLink).
   const after = apart(payload, args.req)
   await emit(payload, { type: 'link-ended', actor: String(args.user.id), target: String(idOf(link.minor)), via: reason === 'removed-by-staff' ? 'staff' : 'self', ref: { guardianship: String(link.id), reason }, req: after })
@@ -150,10 +152,12 @@ export async function endComeOfAge(payload: Payload): Promise<number> {
       const id = String(idOf(link.minor))
       if (!seen.has(id)) seen.set(id, await minorNow(payload, await loadUser(payload, idOf(link.minor))))
       if (seen.get(id)) continue
+      // Access to the kid's requests goes first: if that fails, the link stays active and the next run tries again.
+      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
       const done = await payload.db.updateOne({ collection: o.guardianships, where: { and: [{ id: { equals: link.id } }, { status: { equals: 'active' } }] } as Where, data: { status: 'ended', endedAt: new Date().toISOString(), endReason: 'came-of-age' } } as never)
       if (!done) continue
       ended++
-      await withdrawPending(payload, idOf(link.guardian)!, idOf(link.minor)!)
+      await sweepAfterEnd(payload, idOf(link.guardian)!, idOf(link.minor)!)
       await emit(payload, { type: 'came-of-age', actor: null, target: id, via: 'system', ref: { guardianship: String(link.id) } })
       await notice(payload, { to: idOf(link.minor)!, kind: 'guardians:came-of-age', params: {} })
       await notice(payload, { to: idOf(link.guardian)!, kind: 'guardians:link-ended', params: {} })
@@ -199,7 +203,7 @@ export async function pruneLinkCodes(payload: Payload): Promise<void> {
  * When a link ends: the ex-guardian's pending suggestions are withdrawn, and they're taken off the audience of the
  * kid's requests, so they no longer read them.
  */
-async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: Req) {
+async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: Req, announce = true) {
   const o = configOf(payload)
   const tx = req?.transactionID ? { req: req as never } : {}
   const shared = (await payload.find({ collection: o.requests as CollectionSlug, where: { and: [{ minor: { equals: minor } }, { audience: { contains: guardian } }] }, pagination: false, ...sys, ...tx })).docs as Doc[]
@@ -210,7 +214,19 @@ async function withdrawPending(payload: Payload, guardian: ID, minor: ID, req?: 
     data: { status: 'withdrawn', decidedAt: new Date().toISOString() },
     ...tx,
   } as never)
-  await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
+  if (announce) await emit(payload, { type: 'suggestion-withdrawn', actor: null, target: String(minor), via: 'system', ref: { guardian: String(guardian), reason: 'link-ended' } })
+}
+
+/**
+ * Once a link is marked ended, the same clean-up runs again, quietly, for a request or suggestion made while it was
+ * ending. The link is already ended, so a failure here is logged: the person's access through the link has stopped.
+ */
+async function sweepAfterEnd(payload: Payload, guardian: ID, minor: ID) {
+  try {
+    await withdrawPending(payload, guardian, minor, undefined, false)
+  } catch (error) {
+    payload.logger.error({ err: safeError(error), msg: 'guardians: the second clean-up after a link ended failed' })
+  }
 }
 
 /** A manager raises one guardian's kid limit (it never goes below the default), from their own session. Checked with the manage rule. */
