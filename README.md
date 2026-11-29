@@ -62,11 +62,15 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
 
 **On its own:** it needs a users collection, MongoDB with transactions, and three things from you: `isMinor`, `access.manage` and `actingFor`. Without Notifications, notices go to your `onNotice`. It doesn't depend on any other plugin.
 
+**Needs:** Payload `^3.80.0` as a peer dependency. No other EXTANT APE plugin is required.
+
 **Works with:**
 - **Age Gate:** `isMinor` can read Age Gate's `minorUntil`, as the Install example does.
 - **Hats:** Hats, or your own switcher, answers `actingFor`, so a guardian who switched into a kid's account is still seen as the guardian.
 - **Notifications:** when it's installed, Guardians registers its kinds through `config.custom.notificationKinds` and sends through `config.custom.notifications.notify`.
 - **Audit Trail:** pass `onEvent` through Audit Trail's `fromPluginEvent`, and use `viaGuardian(req)` in its `via`.
+
+**Color Theory:** none needed. It has no screens of its own, and its collections use Payload's standard admin, which takes Color Theory's admin colors when its `applyToAdmin` option is on.
 
 **Family:** It's part of the **Identity** family (a working draft): plugins designed to sit together for accounts and access.
 
