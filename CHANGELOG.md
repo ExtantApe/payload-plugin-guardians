@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`hideEndedLinks: true` hides ended links from the two sides.** Before, a guardian and a minor could always read their own ended links. With the option on, they see only active links, and managers (`access.manage`) still read every link. Default `false`, so nothing changes without it. Security release: no, though it narrows who reads links when switched on. Host action: none. Tested: two new tests that fail without the change (both sides, the guardian who ended it, a stranger, a manager); full suite 188 passed.
+- **`hideEndedLinks: true` hides ended links from the two sides.** Before, a guardian and a minor could always read their own ended links. With the option on, they see only active links, and managers (`access.manage`) still read every link. Default `false`, so nothing changes without it. Security release: no, though it narrows who reads links when switched on. Host action: none. A value that isn't `true` or `false` stops start-up, so a text "true" can't leave the filter silently off. Tested: three new tests, two of which fail without the change (both sides, the guardian who ended it, a stranger, a manager; default off; refused values).
 
 ## 0.2.0 (2026-11-27)
 

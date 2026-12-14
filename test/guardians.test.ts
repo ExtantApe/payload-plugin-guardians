@@ -613,6 +613,21 @@ describe('what the security read found', () => {
     expect((await payload.count({ collection: 'guardianships' as never, where: { and: [{ minor: { equals: kid.id } }, { status: { equals: 'active' } }] } as never, overrideAccess: true })).totalDocs).toBe(1)
   })
 
+  it('keeps showing the two sides their ended links unless hideEndedLinks is on, and refuses a non-boolean setting', async () => {
+    const parent = await make()
+    const kid = await make(FUTURE)
+    const g = await link(parent, kid)
+    await endLink(payload, { user: kid, guardianship: g })
+    for (const who of [parent, kid]) {
+      const seen = (await payload.find({ collection: 'guardianships' as never, overrideAccess: false, user: who as never, pagination: false })).docs as Doc[]
+      expect(seen.map((d) => String(d.id))).toEqual([String(g)])
+    }
+    const base = { isMinor: () => false, access: { manage: () => false }, actingFor: () => null }
+    for (const bad of ['true', 'yes', 1, {}, null]) expect(() => guardiansPlugin({ ...base, hideEndedLinks: bad as never })({ collections: [] } as never)).toThrow('`hideEndedLinks` must be true or false')
+    const withUsers = { collections: [{ slug: 'users', auth: true, fields: [] }] } as never
+    for (const ok of [undefined, true, false]) expect(() => guardiansPlugin({ ...base, hideEndedLinks: ok })(withUsers)).not.toThrow()
+  })
+
   it('checks the manage rule before ending a link as staff, and only staff set a kid limit', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
