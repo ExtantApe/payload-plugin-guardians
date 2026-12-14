@@ -698,6 +698,21 @@ describe('what the security read found', () => {
     expect(notices.filter((n) => n.to === String(parent.id))).toHaveLength(0)
   })
 
+  it('sends no suggestion-decided notice to a guardian whose link ended while the suggestion was pending (K1302 race)', async () => {
+    const parent = await make()
+    const kid = await make(FUTURE)
+    const g = await link(parent, kid)
+    const a = await animal(kid)
+    const one = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })) as unknown as { request: string | number }
+    const two = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'y' } })) as unknown as { request: string | number }
+    // The link ends between a check and a write: marked ended directly, so the suggestions stay pending.
+    await payload.update({ collection: 'guardianships' as never, id: g as never, data: { status: 'ended' } as never, overrideAccess: true })
+    notices.length = 0
+    await approveSuggestion(payload, { minor: kid, request: one.request })
+    await declineSuggestion(payload, { minor: kid, request: two.request })
+    expect(notices.filter((n) => n.to === String(parent.id))).toHaveLength(0)
+  })
+
   it('lets a guardian read requests sent to them, and applies an approval as the minor', async () => {
     const parent = await make()
     const kid = await make(FUTURE)

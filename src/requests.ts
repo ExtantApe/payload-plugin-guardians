@@ -1,6 +1,6 @@
 import type { CollectionSlug, Payload, PayloadRequest, Where } from 'payload'
 
-import { APPLYING, canActAs, ownSession } from './act.js'
+import { activeLink, APPLYING, canActAs, ownSession } from './act.js'
 import type { ID, Req, User } from './types.js'
 import { apart, asReq, configOf, DAY, emit, GuardianError, hostCall, idOf, loadUser, minorNow, notice, same, sys, transaction } from './util.js'
 
@@ -15,9 +15,12 @@ async function load(payload: Payload, id: ID, req?: Req): Promise<Doc | null> {
 }
 
 /** Is this guardian linked to this minor right now? An ended link is not. */
-async function linkedNow(payload: Payload, guardian: ID, minor: ID): Promise<boolean> {
-  const o = configOf(payload)
-  return (await payload.count({ collection: o.guardianships as CollectionSlug, where: { and: [{ guardian: { equals: guardian } }, { minor: { equals: minor } }, { status: { equals: 'active' } }] }, ...sys })).totalDocs > 0
+async function linkedNow(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
+  try {
+    return await activeLink(payload, guardian, minor, req)
+  } catch {
+    return false // can't tell: treat as ended, so nothing about the minor goes out
+  }
 }
 
 /**
@@ -132,7 +135,8 @@ export async function approveSuggestion(payload: Payload, args: { minor: User; r
     if (!(await move(payload, r.id, 'pending', { status: 'approved', decidedAt: new Date().toISOString(), decidedBy: args.minor.id, ...(applied && r.operation === 'create' ? { appliedId: String(applied) } : {}) }, tx)))
       throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
     await emit(payload, { type: 'suggestion-approved', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: tx })
-    await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'approved' }, req: tx })
+    // Checked again here, in the transaction: a link that ended after the suggestion was made gets no word about the minor.
+    if (await linkedNow(payload, idOf(r.guardian)!, args.minor.id, tx)) await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'approved' }, req: tx })
     return { applied }
   }, stillPending(payload, args.request))
 }
@@ -144,7 +148,7 @@ export async function declineSuggestion(payload: Payload, args: { minor: User; r
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'declined', decidedAt: new Date().toISOString(), decidedBy: args.minor.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
   await emit(payload, { type: 'suggestion-declined', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: apart(payload, args.req) })
-  await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'declined' }, req: apart(payload, args.req) })
+  if (await linkedNow(payload, idOf(r.guardian)!, args.minor.id)) await notice(payload, { to: idOf(r.guardian)!, kind: 'guardians:suggestion-decided', params: { decision: 'declined' }, req: apart(payload, args.req) })
 }
 
 /** The minor reopens a declined suggestion, from their own session: it's back on their list to decide again. */
