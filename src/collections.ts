@@ -7,14 +7,14 @@ const nobody: Access = () => false
 const isManager = (o: Resolved) => async (args: Parameters<Access>[0]) => managerSays(args.req.payload, o.manage, args)
 
 /**
- * The two sides of a link or request, and managers. Others see nothing. If the manage rule throws, nobody does; if
+ * The two sides of a link or request, and managers. Others see nothing. With `activeOnly`, the two sides see only active links. If the manage rule throws, nobody does; if
  * it lost the caller's transaction, the read fails (`TransactionLost`). `linked` fields (a request's audience) only
  * count for the minors the reader has an active link to now, read from saved data at each check: a stale audience
  * entry, such as one saved by a request that raced the link ending, gives no access. If that read fails, they don't
  * count.
  */
 const sides =
-  (o: Resolved, fields: string[], linked: string[] = []): Access =>
+  (o: Resolved, fields: string[], linked: string[] = [], activeOnly = false): Access =>
   async (args) => {
     const out = await hostCall(args.req.payload, [args.req], () => o.manage(args))
     if (!out.ok) {
@@ -29,7 +29,8 @@ const sides =
       const minors = await linkedMinors(o, args.req.payload, u.id)
       if (minors.length) for (const f of linked) or.push({ and: [{ [f]: { equals: u.id } }, { minor: { in: minors } }] })
     }
-    return { or }
+    const own: Where = { or }
+    return activeOnly ? { and: [{ status: { equals: 'active' } }, own] } : own
   }
 
 /** The minors a guardian has an active link to, outside any transaction. Empty if the read fails. */
@@ -50,7 +51,7 @@ export const guardianshipsCollection = (o: Resolved): CollectionConfig => ({
   labels: { singular: 'Guardianship', plural: 'Guardianships' },
   admin: { group: o.adminGroup, defaultColumns: ['guardian', 'minor', 'status', 'startedAt', 'endedAt'] },
   // Every change goes through the plugin's functions, which check the person. Ended links are kept.
-  access: { read: sides(o, ['guardian', 'minor']), create: nobody, update: nobody, delete: nobody },
+  access: { read: sides(o, ['guardian', 'minor'], [], o.hideEndedLinks), create: nobody, update: nobody, delete: nobody },
   timestamps: true,
   indexes: [{ fields: ['minor', 'status'] }, { fields: ['guardian', 'status'] }],
   fields: [

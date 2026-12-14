@@ -34,6 +34,7 @@ export const guardiansPlugin =
       actingFor: options.actingFor,
       records: options.records ?? [],
       approvals: options.approvals ?? {},
+      hideEndedLinks: options.hideEndedLinks === true,
       maxGuardians: options.maxGuardians ?? 2,
       maxKids: options.maxKids ?? 5,
       codeHours: options.codeHours ?? 168,
@@ -45,6 +46,8 @@ export const guardiansPlugin =
     // Fail closed: no rule for who's a minor, or for who manages, means nothing works rather than everything.
     if (typeof o.isMinor !== 'function') throw new Error('Guardians: give `isMinor`, saying who is a minor now (for example from Age Gate’s minorUntil).')
     if (typeof o.manage !== 'function') throw new Error('Guardians: give `access.manage`, saying who may see every link and request.')
+    // A privacy switch that is silently ignored would be worse than none, so anything but true or false stops start-up.
+    if (options.hideEndedLinks !== undefined && typeof options.hideEndedLinks !== 'boolean') throw new Error('Guardians: `hideEndedLinks` must be true or false (the text "true" would not turn it on).')
     // A switcher that acts as another account must say so, or a guardian acting as the kid would look like the kid.
     if (typeof o.actingFor !== 'function') throw new Error('Guardians: give `actingFor`, saying who is acting for whom when your site lets one account act as another (return null or undefined, never false, when it doesn’t).')
     const collections = config.collections ?? []

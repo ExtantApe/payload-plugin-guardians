@@ -2,6 +2,13 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-12-13: hideEndedLinks (K1296)
+
+- **Covered, added:** with the option on, each side sees only active links, the guardian who ended one loses it too, a stranger sees nothing and a manager sees every link (`test/hide-ended.test.ts`). With it unset, both sides still see their ended link, and anything but true or false stops start-up (`guardians.test.ts`, the line about hideEndedLinks).
+- **Checked by hand in review, not kept as tests:** where, sort, select, count, findByID, depth, joins and bulk writes over REST give nothing extra; default off matches the old behavior; the plugin's own reads still see ended links.
+- **Skipped:** GraphQL (the package isn't installed here).
+- **Known gap, not in this option:** an ex-guardian can still read their old suggestions in `guardian-requests`.
+
 ## 2026-12-13: 14-day check
 
 Nothing in `src/` or `test/` changed since the last entry. The changes were the release and merge-bot workflows, `RELEASING.md`, `CLAUDE.md`, and a README section on what Guardians needs. Checked: `payload` is the only peer dependency, and `src/` imports no other `@extantape` package, as the README says. Gaps added: none.
