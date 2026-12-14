@@ -18,8 +18,10 @@ async function load(payload: Payload, id: ID, req?: Req): Promise<Doc | null> {
 async function linkedNow(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
   try {
     return await activeLink(payload, guardian, minor, req)
-  } catch {
-    return false // can't tell: treat as ended, so nothing about the minor goes out
+  } catch (error) {
+    // Can't tell: treat it as ended, so nothing about the minor goes out. Logged, so a site can see notices were held back.
+    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: the link read failed, so it was treated as ended' })
+    return false
   }
 }
 
