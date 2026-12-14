@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`hideEndedLinks: true` hides ended links from the two sides.** Before, a guardian and a minor could always read their own ended links. With the option on, they see only active links, and managers (`access.manage`) still read every link. Default `false`, so nothing changes without it. Security release: no, though it narrows who reads links when switched on. Host action: none. Tested: two new tests that fail without the change (both sides, the guardian who ended it, a stranger, a manager); full suite 188 passed.
+
 ## 0.2.0 (2026-11-27)
 
 Changes how the functions are called since 0.1.0. Read the **Upgrading** notes below.

@@ -94,9 +94,12 @@ guardiansPlugin({
   approvals: {
     'join-project': { label: 'Join a project', expiresDays: 30, apply: async ({ request, minor, req, payload }) => { /* join, as the minor */ } },
   },
+  hideEndedLinks: true, // optional: the two sides see only active links; managers still see every link
   onEvent: (e) => recordInMyAuditTrail(e),
 })
 ```
+
+Ended links are kept. By default the guardian and the minor can still read their own ended links. With `hideEndedLinks: true` they can't, so a link that ended disappears from the REST and Local API reads they make; managers (your `access.manage`) still read every link, ended ones included.
 
 Build the collections' indexes before first use. Run `endComeOfAge` and `pruneLinkCodes` daily.
 

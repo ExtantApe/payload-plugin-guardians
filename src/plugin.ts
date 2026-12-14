@@ -34,6 +34,7 @@ export const guardiansPlugin =
       actingFor: options.actingFor,
       records: options.records ?? [],
       approvals: options.approvals ?? {},
+      hideEndedLinks: options.hideEndedLinks === true,
       maxGuardians: options.maxGuardians ?? 2,
       maxKids: options.maxKids ?? 5,
       codeHours: options.codeHours ?? 168,

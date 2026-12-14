@@ -61,6 +61,11 @@ export type GuardiansOptions = {
   /** Kinds of request a minor sends to a guardian. */
   approvals?: Record<string, ApprovalKind>
   users?: string
+  /**
+   * Hide ended links from everyone but managers. The two sides then see only their active links; ended links are still
+   * kept, and managers still read them. Default false, so the two sides keep seeing their own ended links.
+   */
+  hideEndedLinks?: boolean
   /** Most active guardians per minor. Default 2. */
   maxGuardians?: number
   /** Most kids per guardian, unless a manager raised it for one guardian. Default 5. */
@@ -90,6 +95,7 @@ export type Resolved = {
   actingFor: GuardiansOptions['actingFor']
   records: RecordCollection[]
   approvals: Record<string, ApprovalKind>
+  hideEndedLinks: boolean
   maxGuardians: number
   maxKids: number
   codeHours: number
