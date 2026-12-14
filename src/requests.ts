@@ -14,6 +14,12 @@ async function load(payload: Payload, id: ID, req?: Req): Promise<Doc | null> {
   return (await payload.findByID({ collection: o.requests as CollectionSlug, id, ...sys, disableErrors: true, ...(req?.transactionID ? { req: req as never } : {}) })) as Doc | null
 }
 
+/** Is this guardian linked to this minor right now? An ended link is not. */
+async function linkedNow(payload: Payload, guardian: ID, minor: ID): Promise<boolean> {
+  const o = configOf(payload)
+  return (await payload.count({ collection: o.guardianships as CollectionSlug, where: { and: [{ guardian: { equals: guardian } }, { minor: { equals: minor } }, { status: { equals: 'active' } }] }, ...sys })).totalDocs > 0
+}
+
 /**
  * Is the request still pending, read after a rolled-back transaction? A decision that won the race may not have
  * committed yet, so it looks a few times, about 200 ms in all, before saying it's still pending.
@@ -146,6 +152,8 @@ export async function reopenSuggestion(payload: Payload, args: { minor: User; re
   await ownSession(payload, args.req, args.minor, NOT_FOUND)
   const r = await load(payload, args.request)
   if (!r || r.direction !== 'to-minor' || !same(r.minor, args.minor.id)) throw NOT_FOUND()
+  // A guardian whose link has ended hears nothing more about the minor, and that includes a later decision on this.
+  if (!(await linkedNow(payload, idOf(r.guardian)!, args.minor.id))) throw new GuardianError('guardianGone', 'The guardian who suggested this isn’t linked to you any more, so it can’t be reopened.')
   if (!(await move(payload, r.id, 'declined', { status: 'pending', decidedAt: null, decidedBy: null }))) throw new GuardianError('notDeclined', 'Only a declined suggestion can be reopened.')
   await emit(payload, { type: 'suggestion-reopened', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(r.id) }, req: apart(payload, args.req) })
 }
@@ -154,7 +162,7 @@ export async function reopenSuggestion(payload: Payload, args: { minor: User; re
 export async function withdrawSuggestion(payload: Payload, args: { guardian: User; request: ID; req: Req }) {
   await ownSession(payload, args.req, args.guardian, NOT_FOUND)
   const r = await load(payload, args.request)
-  if (!r || r.direction !== 'to-minor' || !same(r.guardian, args.guardian.id)) throw NOT_FOUND()
+  if (!r || r.direction !== 'to-minor' || !same(r.guardian, args.guardian.id) || !(await linkedNow(payload, args.guardian.id, idOf(r.minor)!))) throw NOT_FOUND()
   if (!(await move(payload, r.id, 'pending', { status: 'withdrawn', decidedAt: new Date().toISOString(), decidedBy: args.guardian.id }))) throw new GuardianError('notPending', 'This suggestion has already been decided.', 409)
   await emit(payload, { type: 'suggestion-withdrawn', actor: String(args.guardian.id), target: String(idOf(r.minor)), via: 'guardian', ref: { request: String(r.id) }, req: apart(payload, args.req) })
 }

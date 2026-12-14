@@ -677,6 +677,27 @@ describe('what the security read found', () => {
     expect(await readBy(other)).toHaveLength(0)
   })
 
+  it('tells an ex-guardian nothing after the link ends: no reopening their declined suggestion, and withdrawing answers like a stranger (K1302)', async () => {
+    const parent = await make()
+    const stranger = await make()
+    const kid = await make(FUTURE)
+    const g = await link(parent, kid)
+    const a = await animal(kid)
+    const declined = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })) as unknown as { request: string | number }
+    const pending = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'y' } })) as unknown as { request: string | number }
+    await declineSuggestion(payload, { minor: kid, request: declined.request })
+    await endLink(payload, { user: kid, guardianship: g })
+    // Their pending one was withdrawn at the end. Asking about it gives the same answer a stranger gets.
+    const asked = await refusedCode(withdrawSuggestion(payload, { guardian: parent, request: pending.request }))
+    expect(asked).toBe('notFound')
+    expect(await refusedCode(withdrawSuggestion(payload, { guardian: stranger, request: pending.request }))).toBe(asked)
+    // The minor can't bring the ex-guardian's declined suggestion back, so no later decision reaches them.
+    expect(await refusedCode(reopenSuggestion(payload, { minor: kid, request: declined.request }))).toBe('guardianGone')
+    notices.length = 0
+    expect(await refusedCode(approveSuggestion(payload, { minor: kid, request: declined.request }))).toBe('notPending')
+    expect(notices.filter((n) => n.to === String(parent.id))).toHaveLength(0)
+  })
+
   it('lets a guardian read requests sent to them, and applies an approval as the minor', async () => {
     const parent = await make()
     const kid = await make(FUTURE)

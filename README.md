@@ -36,7 +36,7 @@ Guardians for Payload: link a minor's account to up to two guardians, turn a gua
   - **`approveSuggestion`** applies it as the minor, with the minor's own access, in one transaction. For a new record, the time it was suggested goes into your `timeField`, for example when the animal was fed. An edit keeps the record's own time.
     - If the minor changed the record since, approving needs `replace: true`. Show "This replaces what you entered".
     - If the record was deleted since, it says `gone`.
-  - **`declineSuggestion`** keeps it for good, and `reopenSuggestion` puts it back on the list. Suggestions never expire.
+  - **`declineSuggestion`** keeps it for good, and `reopenSuggestion` puts it back on the list, unless the guardian who made it is no longer linked (`guardianGone`). Suggestions never expire.
   - The guardian who made a suggestion can withdraw it while it's pending. `pendingCount` gives the kid's badge.
 - **Requests from the minor to a guardian.** You define the kinds (joining a project, a purchase), each with an `apply` and an optional expiry.
   - `requestApproval` tells every active guardian, and each of them can read it. Tell the kid it goes to their guardian before calling it.
