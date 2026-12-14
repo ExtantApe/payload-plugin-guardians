@@ -16,6 +16,7 @@ let config: SanitizedConfig
 let mongo: MongoMemoryReplSet
 const events: GuardianEvent[] = []
 const notices: { to: string; kind: string }[] = []
+let afterNotice: (() => Promise<void>) | undefined
 let applySawUser: unknown = null
 let n = 0
 let isMinorThrows = false
@@ -176,6 +177,7 @@ beforeAll(async () => {
           if (noticeMode === 'throws') throw new Error('made-up notifier outage')
           if (noticeMode === 'catchRead') await failingRead(req ?? { payload }).catch(() => undefined)
           notices.push({ to: String(to), kind })
+          await afterNotice?.()
         },
       }),
     ],
@@ -738,6 +740,26 @@ describe('what the security read found', () => {
     const read = async (u: unknown) => (await payload.find({ collection: 'guardian-requests' as never, where: { id: { equals: request } } as never, overrideAccess: false, user: u as never })).docs
     expect(await read(leaves)).toHaveLength(0)
     expect(await read(stays)).toHaveLength(1)
+  })
+
+  it('tells no guardian whose link ends while an earlier guardian is being told (K1303)', async () => {
+    const first = await make()
+    const second = await make()
+    const kid = await make(FUTURE)
+    const links = new Map([[String(first.id), await link(first, kid)], [String(second.id), await link(second, kid)]])
+    // The link of whoever hasn't been told yet ends after the first notice went out.
+    afterNotice = async () => {
+      afterNotice = undefined
+      const waiting = [...links.keys()].find((id) => id !== notices[0]!.to)!
+      await payload.update({ collection: 'guardianships' as never, id: links.get(waiting) as never, data: { status: 'ended' } as never, overrideAccess: true })
+    }
+    notices.length = 0
+    try {
+      await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'late' })
+    } finally {
+      afterNotice = undefined
+    }
+    expect(notices).toHaveLength(1)
   })
 
   it('lets a guardian read requests sent to them, and applies an approval as the minor', async () => {

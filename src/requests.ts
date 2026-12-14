@@ -14,15 +14,20 @@ async function load(payload: Payload, id: ID, req?: Req): Promise<Doc | null> {
   return (await payload.findByID({ collection: o.requests as CollectionSlug, id, ...sys, disableErrors: true, ...(req?.transactionID ? { req: req as never } : {}) })) as Doc | null
 }
 
-/** Is this guardian linked to this minor right now? An ended link is not. */
-async function linkedNow(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
+/** Is this guardian linked to this minor right now? A failed read is logged and comes back unknown. */
+async function linkState(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<'linked' | 'ended' | 'unknown'> {
   try {
-    return await activeLink(payload, guardian, minor, req)
+    return (await activeLink(payload, guardian, minor, req)) ? 'linked' : 'ended'
   } catch (error) {
-    // Can't tell: treat it as ended, so nothing about the minor goes out. Logged, so a site can see notices were held back.
+    // Can't tell. Logged, so a site can see notices were held back.
     payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: the link read failed, so it was treated as ended' })
-    return false
+    return 'unknown'
   }
+}
+
+/** Is this guardian linked to this minor right now? An ended link, or one that can't be read, is not: nothing about the minor goes out. */
+async function linkedNow(payload: Payload, guardian: ID, minor: ID, req?: Req): Promise<boolean> {
+  return (await linkState(payload, guardian, minor, req)) === 'linked'
 }
 
 /**
@@ -210,18 +215,26 @@ export async function requestApproval(payload: Payload, args: { minor: User; kin
     } as never,
     ...sys,
   })) as Doc
-  // A link can end between the list above and now. Anyone no longer linked comes off the audience and hears nothing.
-  const still: Doc[] = []
-  for (const g of guardians) if (await linkedNow(payload, idOf(g.guardian)!, args.minor.id)) still.push(g)
-  if (still.length !== guardians.length) {
-    if (!still.length) {
-      await move(payload, doc.id, 'pending', { status: 'withdrawn', audience: [], decidedAt: now.toISOString() })
-      throw new GuardianError('noGuardian', 'You need a guardian linked to your account to ask for this.')
-    }
-    await move(payload, doc.id, 'pending', { audience: still.map((g) => idOf(g.guardian)) })
+  // A link can end between the list above and now. Anyone whose link has ended comes off the audience (only them: the
+  // stored list is re-read, so endLink's own clean-up isn't undone). A failed read counts as unknown: they stay on the
+  // audience, which reads re-check, but are told nothing below.
+  const ended: Doc[] = []
+  for (const g of guardians) if ((await linkState(payload, idOf(g.guardian)!, args.minor.id)) === 'ended') ended.push(g)
+  if (ended.length === guardians.length) {
+    await move(payload, doc.id, 'pending', { status: 'withdrawn', audience: [], decidedAt: now.toISOString() })
+    throw new GuardianError('noGuardian', 'You need a guardian linked to your account to ask for this.')
+  }
+  if (ended.length) {
+    const gone = new Set(ended.map((g) => String(idOf(g.guardian))))
+    const stored = (await load(payload, doc.id))?.audience as unknown[] | undefined
+    await move(payload, doc.id, 'pending', { audience: (stored ?? []).map(idOf).filter((a) => !gone.has(String(a))) })
+  }
+  // Each guardian's link is checked right before their own notice, and the notices go before the host's event hook,
+  // which can take any amount of time.
+  for (const g of guardians) {
+    if (await linkedNow(payload, idOf(g.guardian)!, args.minor.id)) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: apart(payload, args.req) })
   }
   await emit(payload, { type: 'approval-requested', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(doc.id), kind: args.kind }, req: apart(payload, args.req) })
-  for (const g of still) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: apart(payload, args.req) })
   return { request: doc.id }
 }
 
