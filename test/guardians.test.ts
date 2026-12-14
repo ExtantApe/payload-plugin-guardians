@@ -654,6 +654,29 @@ describe('what the security read found', () => {
     expect((await payload.find({ collection: 'guardian-requests' as never, where: { id: { equals: request } } as never, overrideAccess: false, user: parent as never })).docs).toHaveLength(0)
   })
 
+  it('stops an ex-guardian reading the suggestions they made, which name the minor, once the link ends', async () => {
+    const parent = await make()
+    const other = await make()
+    const kid = await make(FUTURE)
+    const g = await link(parent, kid)
+    const a = await animal(kid)
+    const { request: mine } = (await suggest(payload, { guardian: parent, minor: kid.id, collection: 'animals', operation: 'update', id: a.id, data: { name: 'x' } })) as unknown as { request: string | number }
+    const readBy = async (who: Doc, where: Record<string, unknown> = {}) =>
+      (await payload.find({ collection: 'guardian-requests' as never, where: where as never, overrideAccess: false, user: who as never, pagination: false })).docs as Doc[]
+    // While linked, the guardian reads their own suggestion, by list and by id; the minor reads it too.
+    expect((await readBy(parent)).map((d) => String(d.id))).toEqual([String(mine)])
+    expect(await readBy(kid)).toHaveLength(1)
+    await endLink(payload, { user: kid, guardianship: g })
+    // After it ends the ex-guardian reads nothing, by list, id or where on the minor or on themselves.
+    expect(await readBy(parent)).toHaveLength(0)
+    expect(await readBy(parent, { id: { equals: mine } })).toHaveLength(0)
+    expect(await readBy(parent, { guardian: { equals: parent.id } })).toHaveLength(0)
+    expect(await readBy(parent, { minor: { equals: kid.id } })).toHaveLength(0)
+    // The minor still sees it (withdrawn), a stranger never does.
+    expect(await readBy(kid)).toHaveLength(1)
+    expect(await readBy(other)).toHaveLength(0)
+  })
+
   it('lets a guardian read requests sent to them, and applies an approval as the minor', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
@@ -752,7 +775,7 @@ describe('the final security read', () => {
     expect(lostRace({ code: 11000 })).toBe(false)
   })
 
-  it('stops an ex-guardian reading a request they decided, and still lets them read their own past suggestions', async () => {
+  it('stops an ex-guardian reading a request they decided, and the suggestions they made', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
     const g = await link(parent, kid)
@@ -768,7 +791,7 @@ describe('the final security read', () => {
     expect(String(seenByStaff?.id ?? seenByStaff)).toBe(String(parent.id))
     await endLink(payload, { user: kid, guardianship: g })
     expect((await read(parent, request)).docs).toHaveLength(0)
-    expect((await read(parent, s.request)).docs).toHaveLength(1)
+    expect((await read(parent, s.request)).docs).toHaveLength(0)
     expect((await read(kid, request)).docs).toHaveLength(1)
   })
 

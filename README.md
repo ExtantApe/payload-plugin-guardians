@@ -99,7 +99,7 @@ guardiansPlugin({
 })
 ```
 
-Ended links are kept. By default the guardian and the minor can still read their own ended links. With `hideEndedLinks: true` they can't, so a link that ended disappears from the REST and Local API reads they make; managers (your `access.manage`) still read every link, ended ones included. Suggestions an ex-guardian made earlier stay readable to them in `guardian-requests`; the option doesn't cover those. A value other than `true` or `false` stops start-up.
+Ended links are kept. By default the guardian and the minor can still read their own ended links. With `hideEndedLinks: true` they can't, so a link that ended disappears from the REST and Local API reads they make; managers (your `access.manage`) still read every link, ended ones included. Whatever the option says, a guardian whose link has ended stops reading the suggestions they made in `guardian-requests`, because those name the minor; the minor and managers still read them. A value other than `true` or `false` stops start-up.
 
 Build the collections' indexes before first use. Run `endComeOfAge` and `pruneLinkCodes` daily.
 

@@ -2,6 +2,11 @@
 
 Kept by this repo's maintainers: after each feature or fix, and at least every 14 days while it changes. Newest first.
 
+## 2026-12-13: an ex-guardian's own suggestions (K1301)
+
+- **Covered, added** (`guardians.test.ts`, "stops an ex-guardian reading the suggestions they made"): a linked guardian reads their suggestion; after the link ends they read nothing by list, id, or where on themselves or the minor; the minor still reads it and a stranger never does. The older "decided request" test now expects the ex-guardian to read none of their suggestions.
+- **Skipped:** GraphQL (the package isn't installed here).
+
 ## 2026-12-13: hideEndedLinks (K1296)
 
 - **Covered, added:** with the option on, each side sees only active links, the guardian who ended one loses it too, a stranger sees nothing and a manager sees every link (`test/hide-ended.test.ts`). With it unset, both sides still see their ended link, and anything but true or false stops start-up (`guardians.test.ts`, the line about hideEndedLinks).
