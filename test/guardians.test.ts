@@ -713,6 +713,33 @@ describe('what the security read found', () => {
     expect(notices.filter((n) => n.to === String(parent.id))).toHaveLength(0)
   })
 
+  it('tells no ex-guardian of an approval request when their link ends as it is made, and takes them off its audience (K1303 race)', async () => {
+    const stays = await make()
+    const leaves = await make()
+    const kid = await make(FUTURE)
+    await link(stays, kid)
+    const g = await link(leaves, kid)
+    // The link ends between the guardian list being read and the notices going out.
+    const realCreate = payload.create.bind(payload)
+    ;(payload as { create: unknown }).create = async (args: { collection: string }) => {
+      const doc = await realCreate(args as never)
+      if (args.collection === 'guardian-requests') await payload.update({ collection: 'guardianships' as never, id: g as never, data: { status: 'ended' } as never, overrideAccess: true })
+      return doc
+    }
+    notices.length = 0
+    let request: string | number
+    try {
+      ;({ request } = await requestApproval(payload, { minor: kid, kind: 'join-project', ref: 'p' }))
+    } finally {
+      ;(payload as { create: unknown }).create = realCreate
+    }
+    expect(notices.filter((n) => n.to === String(leaves.id))).toHaveLength(0)
+    expect(notices.filter((n) => n.to === String(stays.id))).toHaveLength(1)
+    const read = async (u: unknown) => (await payload.find({ collection: 'guardian-requests' as never, where: { id: { equals: request } } as never, overrideAccess: false, user: u as never })).docs
+    expect(await read(leaves)).toHaveLength(0)
+    expect(await read(stays)).toHaveLength(1)
+  })
+
   it('lets a guardian read requests sent to them, and applies an approval as the minor', async () => {
     const parent = await make()
     const kid = await make(FUTURE)
@@ -1912,8 +1939,8 @@ describe('decisions on an account need that person’s own session', () => {
         spy.mockRestore()
       }
       expect((await linkOf(g)).status).toBe('ended')
-      // The saved audience still names the ex-guardian; reading checks the link at each read.
-      expect(((await requestOf(request)).audience as Array<{ id?: unknown } | string>).map((a) => String(typeof a === 'object' ? a.id : a))).toContain(String(parent.id))
+      // The request takes the ex-guardian off the audience as it is made (K1303), and reading checks the link at each read as well.
+      expect(((await requestOf(request)).audience as Array<{ id?: unknown } | string>).map((a) => String(typeof a === 'object' ? a.id : a))).not.toContain(String(parent.id))
       expect(await reads(parent, request)).toBe(0)
       expect([await reads(other, request), await reads(kid, request)]).toEqual([1, 1])
     })

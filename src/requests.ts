@@ -210,8 +210,18 @@ export async function requestApproval(payload: Payload, args: { minor: User; kin
     } as never,
     ...sys,
   })) as Doc
+  // A link can end between the list above and now. Anyone no longer linked comes off the audience and hears nothing.
+  const still: Doc[] = []
+  for (const g of guardians) if (await linkedNow(payload, idOf(g.guardian)!, args.minor.id)) still.push(g)
+  if (still.length !== guardians.length) {
+    if (!still.length) {
+      await move(payload, doc.id, 'pending', { status: 'withdrawn', audience: [], decidedAt: now.toISOString() })
+      throw new GuardianError('noGuardian', 'You need a guardian linked to your account to ask for this.')
+    }
+    await move(payload, doc.id, 'pending', { audience: still.map((g) => idOf(g.guardian)) })
+  }
   await emit(payload, { type: 'approval-requested', actor: String(args.minor.id), target: String(args.minor.id), via: 'self', ref: { request: String(doc.id), kind: args.kind }, req: apart(payload, args.req) })
-  for (const g of guardians) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: apart(payload, args.req) })
+  for (const g of still) await notice(payload, { to: idOf(g.guardian)!, kind: 'guardians:approval-requested', params: { what: kind.label }, actor: args.minor.id, req: apart(payload, args.req) })
   return { request: doc.id }
 }
 
