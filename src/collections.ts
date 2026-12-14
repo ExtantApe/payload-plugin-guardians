@@ -85,8 +85,9 @@ export const requestsCollection = (o: Resolved): CollectionConfig => ({
   slug: o.requests,
   labels: { singular: 'Guardian request', plural: 'Guardian requests' },
   admin: { group: o.adminGroup, defaultColumns: ['direction', 'kind', 'minor', 'status', 'createdAt'] },
-  // The minor, the guardian who suggested (to-minor), and the guardians a request went to while they're linked.
-  access: { read: sides(o, ['minor', 'guardian'], ['audience']), create: nobody, update: nobody, delete: nobody },
+  // The minor, and while they're linked to that minor, the guardian who suggested (to-minor) and the guardians a request
+  // went to. A suggestion names the minor, so a guardian whose link has ended stops reading what they suggested.
+  access: { read: sides(o, ['minor'], ['guardian', 'audience']), create: nobody, update: nobody, delete: nobody },
   timestamps: true,
   indexes: [{ fields: ['minor', 'status'] }],
   fields: [
