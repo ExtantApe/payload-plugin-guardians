@@ -33,3 +33,4 @@ Dated decisions for this repo, newest last.
 - 2026-12-13: `hideEndedLinks` (off by default) hides ended links from the guardian and the minor; managers still read every link. A value that is not true or false stops start-up. Pending suggestions in guardian-requests are not covered.
 
 - 2026-12-13 (K1301): a guardian whose link has ended no longer reads the suggestions they made in guardian-requests, because they name the minor. They read them only while linked to that minor, the same as requests sent to guardians. This reverses the earlier choice that let a guardian keep reading their own past suggestions; asked for by the chief of staff as a minors-privacy fix.
+- 2026-12-13 (K1302): a minor cannot reopen a suggestion whose guardian is no longer linked (`guardianGone`), and `withdrawSuggestion` answers an ex-guardian `notFound`. Both found in the K1301 review as ways an ex-guardian still learned about the minor. Tools default, no owner decision involved.

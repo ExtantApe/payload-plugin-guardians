@@ -234,3 +234,8 @@ Gaps skipped: GraphQL (same access functions as REST), a real role switcher, upl
 - when `onEvent` throws during a user delete, the account is kept, the link stays active, the suggestion stays pending and the request's audience is unchanged.
 
 Mutation check, in a throwaway copy: 6 of 6 caught (busy never given, busy always given, and each of the four places the delete's `req` is passed on).
+
+## 2026-12-13 (K1302)
+
+Covered: a link that has ended gives the ex-guardian nothing more. `reopenSuggestion` refuses (`guardianGone`) when the suggesting guardian is no longer linked, and `withdrawSuggestion` answers an ex-guardian `notFound` like a stranger. Added 1 test, which fails on main. Not covered: GraphQL (not installed here).
+Review round: a link that ends between the reopen check and its write left a pending suggestion, so the minor's later decision still sent the ex-guardian a notice. `approveSuggestion` and `declineSuggestion` now check the link again before sending it (1 more test, fails without the check). Not fixed here: `requestApproval` has the same race on main for its audience (low, own task), and coming of age before the daily run still counts as linked.
