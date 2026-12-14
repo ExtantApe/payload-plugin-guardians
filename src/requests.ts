@@ -20,7 +20,7 @@ async function linkState(payload: Payload, guardian: ID, minor: ID, req?: Req): 
     return (await activeLink(payload, guardian, minor, req)) ? 'linked' : 'ended'
   } catch (error) {
     // Can't tell. Logged, so a site can see notices were held back.
-    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: the link read failed, so it was treated as ended' })
+    payload.logger.error({ err: { name: (error as Error)?.name }, msg: 'guardians: the link read failed, so nothing was sent on its account' })
     return 'unknown'
   }
 }
